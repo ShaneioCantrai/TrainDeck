@@ -3,7 +3,11 @@ package ca.maplevibe.traindeck;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
 import android.os.Handler;
@@ -16,6 +20,7 @@ import android.view.WindowManager;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
@@ -241,18 +246,52 @@ public class MainActivity extends Activity implements TrainDeckView.Callback {
     private void showAppMenu() {
         new AlertDialog.Builder(this)
                 .setTitle("TrainDeck")
-                .setItems(new CharSequence[]{"Options", "Rearrange Deck", "Quit"}, (dialog, which) -> {
+                .setItems(new CharSequence[]{"Options", "Rearrange Deck", "Got an idea?", "Quit"}, (dialog, which) -> {
                     if (which == 0) {
                         showTargetEditor();
                     } else if (which == 1) {
                         deckView.setRearrangeMode(true);
                     } else if (which == 2) {
+                        showFeedbackDialog();
+                    } else if (which == 3) {
                         finishAndRemoveTask();
                     }
                 })
                 .setNegativeButton("Cancel", null)
                 .setOnDismissListener(dialog -> hideSystemUi())
                 .show();
+    }
+
+    private void showFeedbackDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("Got an idea?")
+                .setMessage("Tell me about a feature, a locomotive or an improvement you'd like to see.\n\n"
+                        + "GitHub needs a free account. Or email " + FeedbackLinks.EMAIL + ".")
+                .setPositiveButton("Open GitHub", (dialog, which) -> openFeedbackLink(
+                        new Intent(Intent.ACTION_VIEW, Uri.parse(FeedbackLinks.FEATURE_REQUEST_URL)),
+                        "No web browser found. Please email " + FeedbackLinks.EMAIL))
+                .setNeutralButton("Send email", (dialog, which) -> openFeedbackLink(
+                        new Intent(Intent.ACTION_SENDTO, Uri.parse(FeedbackLinks.mailto(appVersion()))),
+                        "No email app found. Please write to " + FeedbackLinks.EMAIL))
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener(dialog -> hideSystemUi())
+                .show();
+    }
+
+    private void openFeedbackLink(Intent intent, String notFoundMessage) {
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException ex) {
+            Toast.makeText(this, notFoundMessage, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException ex) {
+            return "unknown version";
+        }
     }
 
     private void showButtonEditor(int index, DeckProfile.ButtonDef button) {

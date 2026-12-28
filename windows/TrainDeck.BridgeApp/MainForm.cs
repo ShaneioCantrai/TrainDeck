@@ -29,6 +29,7 @@ internal sealed class MainForm : Form
     private readonly Button openRunsButton = new();
     private readonly Button openProfileButton = new();
     private readonly Button toggleLogButton = new();
+    private readonly Button feedbackButton = new();
     private readonly TextBox logBox = new();
     private readonly NotifyIcon trayIcon = new();
     private readonly ContextMenuStrip trayMenu = new();
@@ -258,7 +259,7 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Top,
             Height = 78
         };
-        row.Resize += (_, _) => row.Height = Math.Max(76, row.PreferredSize.Height + 6);
+        row.Resize += (_, _) => row.Height = Math.Max(76, WrappedHeight(row) + 6);
 
         row.Controls.Add(new Label
         {
@@ -327,7 +328,7 @@ internal sealed class MainForm : Form
             Height = 90,
             Margin = new Padding(0, 12, 0, 0)
         };
-        buttonRow.Resize += (_, _) => buttonRow.Height = Math.Max(84, buttonRow.PreferredSize.Height + 6);
+        buttonRow.Resize += (_, _) => buttonRow.Height = Math.Max(84, WrappedHeight(buttonRow) + 6);
 
         launchTabletButton.Text = "Launch Tablet App";
         launchTabletButton.Width = 150;
@@ -488,6 +489,12 @@ internal sealed class MainForm : Form
             ApplyResponsiveLayout();
         };
         buttonRow.Controls.Add(toggleLogButton);
+
+        feedbackButton.Text = "Got an idea?";
+        feedbackButton.Width = 120;
+        feedbackButton.Height = 34;
+        feedbackButton.Click += (_, _) => FeedbackDialog.Show(this);
+        buttonRow.Controls.Add(feedbackButton);
 
         controlPanel.Controls.Add(buttonRow);
         controlPanel.Controls.Add(row);
@@ -683,6 +690,10 @@ internal sealed class MainForm : Form
             WrapContents = false
         };
     }
+
+    // PreferredSize ignores the current width, so it misses rows that wrap and they get cut off.
+    private static int WrappedHeight(FlowLayoutPanel panel) =>
+        panel.GetPreferredSize(new Size(panel.ClientSize.Width, 0)).Height;
 
     private static void SetSafeSplitterDistance(SplitContainer splitContainer, int requestedDistance)
     {
