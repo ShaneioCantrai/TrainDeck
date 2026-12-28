@@ -1,10 +1,12 @@
 package ca.maplevibe.traindeck;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.view.HapticFeedbackConstants;
@@ -35,7 +37,10 @@ public final class TrainDeckView extends View {
     private static final int MODE_CAB = 0;
     private static final int MODE_WALK = 1;
     private static final int MODE_ASSIST = 2;
+    private static final int MODE_VIEW = 3;
     private static final float POINTER_SENSITIVITY = 1.15f;
+    private static final float VIEW_LOOK_SENSITIVITY = 1.35f;
+    private static final float VIEW_STICK_DEADBAND = 0.24f;
     private static final float TOUCHPAD_LONG_PRESS_SLOP_DP = 10f;
     private static final long TOUCHPAD_TAP_TIMEOUT_MS = 260L;
     private static final float TOUCHPAD_TAP_SLOP_DP = 12f;
@@ -62,6 +67,8 @@ public final class TrainDeckView extends View {
         void onSettingsRequested();
 
         void onMenuRequested();
+
+        void onGameViewToggled(boolean enabled);
     }
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -75,6 +82,11 @@ public final class TrainDeckView extends View {
     private final RectF cabModeRect = new RectF();
     private final RectF walkModeRect = new RectF();
     private final RectF assistModeRect = new RectF();
+    private final RectF gameViewToggleRect = new RectF();
+    private final RectF gameOverlayRect = new RectF();
+    private final RectF viewMediaRect = new RectF();
+    private final RectF viewPowerRect = new RectF();
+    private final RectF viewStickRect = new RectF();
     private final RectF walkTouchpadRect = new RectF();
     private final RectF throttleInfoRect = new RectF();
     private final RectF speedHoldShortcutRect = new RectF();
@@ -89,6 +101,7 @@ public final class TrainDeckView extends View {
     private final RectF speedHoldPlus5Rect = new RectF();
     private final RectF runRecordRect = new RectF();
     private final RectF[] walkButtonRects = new RectF[12];
+    private final RectF[] viewButtonRects = new RectF[6];
     private final RectF[] pageRects = new RectF[4];
     private final RectF[] buttonRects = new RectF[24];
     private final AxisControl[] axes = new AxisControl[]{
@@ -113,9 +126,18 @@ public final class TrainDeckView extends View {
             new WalkControl("Right Click", "mouse_right", Color.rgb(190, 54, 45)),
             new WalkControl("Middle", "mouse_middle", Color.rgb(190, 54, 45))
     };
+    private static final WalkControl[] VIEW_CONTROLS = new WalkControl[]{
+            new WalkControl("Click", "mouse_left", Color.rgb(190, 54, 45)),
+            new WalkControl("Interact", "walk_interact", Color.rgb(59, 130, 196)),
+            new WalkControl("Sprint", "walk_sprint", Color.rgb(217, 154, 49)),
+            new WalkControl("Jump", "walk_jump", Color.rgb(59, 130, 196)),
+            new WalkControl("Crouch", "walk_crouch", Color.rgb(176, 106, 190)),
+            new WalkControl("Esc", "walk_escape", Color.rgb(206, 84, 65))
+    };
 
     private Callback callback;
     private DeckProfile profile;
+    private String deckStatus = "Default deck";
     private String targetHost = "";
     private int targetPort = 0;
     private int deckMode = MODE_CAB;
@@ -136,6 +158,20 @@ public final class TrainDeckView extends View {
     private boolean touchpadTapCandidate = false;
     private boolean touchpadTwoFingerTapCandidate = false;
     private boolean touchpadTapConsumed = false;
+    private int activeViewButton = -1;
+    private int activeViewButtonPointerId = -1;
+    private int activeViewStickPointerId = -1;
+    private int activeViewLookPointerId = -1;
+    private float viewStickCenterX = 0f;
+    private float viewStickCenterY = 0f;
+    private float viewStickKnobX = 0f;
+    private float viewStickKnobY = 0f;
+    private float lastViewLookX = 0f;
+    private float lastViewLookY = 0f;
+    private boolean viewForwardHeld = false;
+    private boolean viewBackHeld = false;
+    private boolean viewLeftHeld = false;
+    private boolean viewRightHeld = false;
     private Runnable touchpadDragRunnable;
     private Runnable commandHoldRunnable;
     private Runnable longPressRunnable;
@@ -160,6 +196,8 @@ public final class TrainDeckView extends View {
     private boolean runRecording = false;
     private float runRecordingElapsedSeconds = Float.NaN;
     private long speedUpdatedAt = 0L;
+    private boolean gameViewEnabled = false;
+    private Bitmap gameFrame;
 
     public TrainDeckView(Context context) {
         super(context);
@@ -173,6 +211,9 @@ public final class TrainDeckView extends View {
         for (int i = 0; i < walkButtonRects.length; i++) {
             walkButtonRects[i] = new RectF();
         }
+        for (int i = 0; i < viewButtonRects.length; i++) {
+            viewButtonRects[i] = new RectF();
+        }
     }
 
     public void setCallback(Callback callback) {
@@ -181,6 +222,36 @@ public final class TrainDeckView extends View {
 
     public void setProfile(DeckProfile profile) {
         this.profile = profile;
+        invalidate();
+    }
+
+    public void setDeckStatus(String status) {
+        deckStatus = status == null || status.trim().isEmpty() ? "Deck retained" : status.trim();
+        invalidate();
+    }
+
+    /** Releases held controls and clears cab-specific transient UI before a profile replacement. */
+    public void prepareForDeckSwitch() {
+        clearLongPress();
+        clearCommandHold();
+        clearEmergencyHold();
+        if (activeButton >= 0 && profile != null && activeButton < profile.activeButtons().size() && callback != null) {
+            callback.onButtonUp(activeButton, profile.activeButtons().get(activeButton));
+        }
+        releaseWalkControls();
+        releaseViewControls();
+        activeButton = -1;
+        activeAxis = -1;
+        rearrangeMode = false;
+        rearrangeSelectedButton = -1;
+        throttleNeutralDetentActive = false;
+        emergencyUnlocked = false;
+        afbEnabled = false;
+        toggleStates.clear();
+        pulseUntil.clear();
+        for (AxisControl axis : axes) {
+            axis.value = axis.initialValue;
+        }
         invalidate();
     }
 
@@ -193,6 +264,7 @@ public final class TrainDeckView extends View {
         clearCommandHold();
         clearEmergencyHold();
         releaseWalkControls();
+        releaseViewControls();
         if (value) {
             deckMode = MODE_CAB;
         }
@@ -239,6 +311,14 @@ public final class TrainDeckView extends View {
         targetPort = port;
         capabilitiesKnown = false;
         axisOptions.clear();
+        invalidate();
+    }
+
+    public void setGameFrame(Bitmap bitmap) {
+        if (gameFrame != null && gameFrame != bitmap && !gameFrame.isRecycled()) {
+            gameFrame.recycle();
+        }
+        gameFrame = bitmap;
         invalidate();
     }
 
@@ -292,8 +372,13 @@ public final class TrainDeckView extends View {
             drawWalkDeck(canvas, w, h);
         } else if (deckMode == MODE_ASSIST) {
             drawAssistDeck(canvas, w, h);
+        } else if (deckMode == MODE_VIEW) {
+            drawViewDeck(canvas, w, h);
         } else {
             drawAxes(canvas, w, h);
+            if (gameViewEnabled) {
+                drawGameOverlay(canvas, w, h);
+            }
             drawButtons(canvas, w, h);
         }
     }
@@ -343,6 +428,11 @@ public final class TrainDeckView extends View {
                     return true;
                 }
 
+                if (gameViewToggleRect.contains(x, y)) {
+                    setDeckMode(MODE_VIEW);
+                    return true;
+                }
+
                 if (rearrangeMode) {
                     int page = hitPage(x, y);
                     if (page >= 0 && profile != null && profile.setActivePage(page)) {
@@ -365,12 +455,21 @@ public final class TrainDeckView extends View {
                     return handleWalkDown(x, y, event.getPointerId(actionIndex));
                 }
 
+                if (deckMode == MODE_VIEW) {
+                    return handleViewDown(x, y, event.getPointerId(actionIndex));
+                }
+
                 if (deckMode == MODE_ASSIST) {
                     return handleAssistDown(x, y);
                 }
 
                 if (speedHoldShortcutRect.contains(x, y)) {
                     setDeckMode(MODE_ASSIST);
+                    return true;
+                }
+
+                if (gameViewEnabled && gameOverlayRect.contains(x, y)) {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     return true;
                 }
 
@@ -432,6 +531,10 @@ public final class TrainDeckView extends View {
                     return handleWalkMove(event);
                 }
 
+                if (deckMode == MODE_VIEW) {
+                    return handleViewMove(event);
+                }
+
                 if (activeAxis >= 0) {
                     if (isStepAxis(axes[activeAxis].control)) {
                         return true;
@@ -445,11 +548,19 @@ public final class TrainDeckView extends View {
                 if (deckMode == MODE_WALK) {
                     return handleWalkPointerDown(event);
                 }
+                if (deckMode == MODE_VIEW) {
+                    return handleViewDown(x, y, event.getPointerId(actionIndex));
+                }
                 return true;
 
             case MotionEvent.ACTION_POINTER_UP:
                 if (deckMode == MODE_WALK) {
                     return handleWalkPointerUp(event);
+                }
+                if (deckMode == MODE_VIEW) {
+                    handleViewPointerUp(event.getPointerId(actionIndex));
+                    invalidate();
+                    return true;
                 }
                 return true;
 
@@ -462,6 +573,12 @@ public final class TrainDeckView extends View {
                 if (deckMode == MODE_WALK) {
                     handleWalkUp(x, y);
                     releaseWalkControls();
+                    invalidate();
+                    return true;
+                }
+                if (deckMode == MODE_VIEW) {
+                    releaseViewPointer(event.getPointerId(actionIndex));
+                    releaseViewControls();
                     invalidate();
                     return true;
                 }
@@ -506,6 +623,9 @@ public final class TrainDeckView extends View {
         paint.setFakeBoldText(true);
         canvas.drawText("TrainDeck", dp(18), dp(37), paint);
         paint.setFakeBoldText(false);
+        paint.setColor(Color.rgb(174, 184, 192));
+        paint.setTextSize(dp(8));
+        canvas.drawText(shortDeckStatus(), dp(18), dp(51), paint);
 
         settingsRect.set(rearrangeMode ? w - dp(132) : w - dp(58), dp(9), w - dp(14), dp(49));
         paint.setColor(rearrangeMode ? Color.rgb(73, 160, 120) : Color.rgb(27, 32, 37));
@@ -531,9 +651,11 @@ public final class TrainDeckView extends View {
         cabModeRect.set(dp(165), dp(9), dp(246), dp(49));
         walkModeRect.set(dp(253), dp(9), dp(334), dp(49));
         assistModeRect.set(dp(341), dp(9), dp(430), dp(49));
+        gameViewToggleRect.set(dp(444), dp(9), dp(525), dp(49));
         drawModeButton(canvas, cabModeRect, "Cab", deckMode == MODE_CAB);
         drawModeButton(canvas, walkModeRect, "Walk", deckMode == MODE_WALK);
         drawModeButton(canvas, assistModeRect, "Assist", deckMode == MODE_ASSIST);
+        drawModeButton(canvas, gameViewToggleRect, "View", deckMode == MODE_VIEW);
 
         if (deckMode == MODE_CAB) {
             drawPageTabs(canvas, w);
@@ -569,12 +691,17 @@ public final class TrainDeckView extends View {
         return capabilitiesKnown ? Color.rgb(73, 160, 120) : Color.rgb(217, 154, 49);
     }
 
+    private String shortDeckStatus() {
+        final int max = 25;
+        return deckStatus.length() <= max ? deckStatus : deckStatus.substring(0, max - 1) + "…";
+    }
+
     private void drawPageTabs(Canvas canvas, float w) {
         if (profile == null) {
             return;
         }
 
-        float left = dp(444);
+        float left = gameViewToggleRect.isEmpty() ? dp(444) : gameViewToggleRect.right + dp(10);
         float right = settingsRect.left - dp(14);
         if (right <= left + dp(150)) {
             for (int i = 0; i < pageRects.length; i++) {
@@ -649,6 +776,86 @@ public final class TrainDeckView extends View {
             }
             left += axisW + gap;
         }
+    }
+
+    private void drawGameOverlay(Canvas canvas, float w, float h) {
+        RectF area = gameOverlayArea(w, h);
+        gameOverlayRect.set(area);
+
+        paint.setAlpha(238);
+        paint.setColor(Color.rgb(9, 12, 15));
+        canvas.drawRoundRect(area, dp(8), dp(8), paint);
+        paint.setAlpha(255);
+
+        RectF media = new RectF(area.left + dp(8), area.top + dp(28), area.right - dp(8), area.bottom - dp(8));
+        if (gameFrame != null && !gameFrame.isRecycled()) {
+            Rect src = new Rect(0, 0, gameFrame.getWidth(), gameFrame.getHeight());
+            RectF dst = fitRect(src.width(), src.height(), media);
+            paint.setFilterBitmap(true);
+            canvas.drawBitmap(gameFrame, src, dst, paint);
+            paint.setFilterBitmap(false);
+        } else {
+            paint.setColor(Color.rgb(20, 25, 30));
+            canvas.drawRoundRect(media, dp(6), dp(6), paint);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(Color.rgb(126, 136, 146));
+            paint.setTextSize(dp(14));
+            paint.setFakeBoldText(true);
+            canvas.drawText("Waiting for stream", media.centerX(), media.centerY() - dp(2), paint);
+            paint.setFakeBoldText(false);
+            paint.setTextSize(dp(10));
+            canvas.drawText("Bridge TCP " + (targetPort + 1), media.centerX(), media.centerY() + dp(16), paint);
+            paint.setTextAlign(Paint.Align.LEFT);
+        }
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(2));
+        paint.setColor(Color.rgb(73, 160, 120));
+        canvas.drawRoundRect(area, dp(8), dp(8), paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        paint.setColor(Color.rgb(174, 219, 190));
+        paint.setTextAlign(Paint.Align.LEFT);
+        paint.setTextSize(dp(11));
+        paint.setFakeBoldText(true);
+        canvas.drawText("GAME VIEW", area.left + dp(10), area.top + dp(18), paint);
+        paint.setFakeBoldText(false);
+    }
+
+    private RectF gameOverlayArea(float w, float h) {
+        AxisControl trainBrake = axisByControl("train_brake");
+        AxisControl afb = axisByControl("afb");
+        float left = trainBrake != null && !trainBrake.rect.isEmpty() ? trainBrake.rect.left : w * 0.50f;
+        float right = afb != null && !afb.rect.isEmpty() ? afb.rect.right : w - dp(18);
+        float top = dp(78);
+        float bottom = h * 0.55f;
+        if (right - left < dp(220)) {
+            left = Math.max(dp(18), w - dp(390));
+            right = w - dp(18);
+        }
+        return new RectF(left, top, right, bottom);
+    }
+
+    private AxisControl axisByControl(String control) {
+        for (AxisControl axis : axes) {
+            if (axis.control.equals(control)) {
+                return axis;
+            }
+        }
+        return null;
+    }
+
+    private RectF fitRect(float sourceW, float sourceH, RectF bounds) {
+        if (sourceW <= 0 || sourceH <= 0) {
+            return new RectF(bounds);
+        }
+
+        float scale = Math.min(bounds.width() / sourceW, bounds.height() / sourceH);
+        float width = sourceW * scale;
+        float height = sourceH * scale;
+        float left = bounds.left + (bounds.width() - width) / 2f;
+        float top = bounds.top + (bounds.height() - height) / 2f;
+        return new RectF(left, top, left + width, top + height);
     }
 
     private void drawThrottleInfoRail(Canvas canvas, RectF rail) {
@@ -1124,6 +1331,112 @@ public final class TrainDeckView extends View {
         paint.setFakeBoldText(true);
         drawCenteredLabel(canvas, control.label, r);
         paint.setFakeBoldText(false);
+    }
+
+    private void drawViewDeck(Canvas canvas, float w, float h) {
+        float margin = dp(18);
+        float gap = dp(12);
+        float top = dp(70);
+        float controlsTop = h - dp(128);
+        float bottom = h - dp(28);
+        for (RectF rect : viewButtonRects) {
+            rect.setEmpty();
+        }
+        viewPowerRect.setEmpty();
+
+        viewMediaRect.set(margin, top, w - margin, controlsTop - gap);
+        paint.setColor(Color.BLACK);
+        canvas.drawRoundRect(viewMediaRect, dp(8), dp(8), paint);
+
+        if (gameFrame != null && !gameFrame.isRecycled()) {
+            Rect src = new Rect(0, 0, gameFrame.getWidth(), gameFrame.getHeight());
+            RectF dst = fitRect(src.width(), src.height(), viewMediaRect);
+            paint.setFilterBitmap(true);
+            canvas.drawBitmap(gameFrame, src, dst, paint);
+            paint.setFilterBitmap(false);
+        } else {
+            paint.setColor(Color.rgb(20, 25, 30));
+            canvas.drawRoundRect(viewMediaRect, dp(8), dp(8), paint);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(Color.rgb(126, 136, 146));
+            paint.setTextSize(dp(16));
+            paint.setFakeBoldText(true);
+            canvas.drawText(gameViewEnabled ? "Waiting for stream" : "View Off", viewMediaRect.centerX(), viewMediaRect.centerY(), paint);
+            paint.setFakeBoldText(false);
+            paint.setTextAlign(Paint.Align.LEFT);
+        }
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(2));
+        paint.setColor(activeViewLookPointerId >= 0 ? Color.WHITE : Color.rgb(73, 160, 120));
+        canvas.drawRoundRect(viewMediaRect, dp(8), dp(8), paint);
+        paint.setStyle(Paint.Style.FILL);
+        drawViewPowerButton(canvas);
+
+        float stickSize = Math.min(dp(116), Math.max(dp(96), (bottom - controlsTop) * 0.96f));
+        viewStickRect.set(margin, controlsTop + (bottom - controlsTop - stickSize) / 2f,
+                margin + stickSize, controlsTop + (bottom - controlsTop + stickSize) / 2f);
+        viewStickCenterX = viewStickRect.centerX();
+        viewStickCenterY = viewStickRect.centerY();
+        if (activeViewStickPointerId < 0) {
+            viewStickKnobX = viewStickCenterX;
+            viewStickKnobY = viewStickCenterY;
+        }
+        drawViewStick(canvas);
+
+        float buttonLeft = viewStickRect.right + gap;
+        int count = VIEW_CONTROLS.length;
+        float bw = (w - margin - buttonLeft - gap * (count - 1)) / count;
+        for (int i = 0; i < count; i++) {
+            RectF r = viewButtonRects[i];
+            r.set(buttonLeft + i * (bw + gap), controlsTop, buttonLeft + i * (bw + gap) + bw, bottom);
+            drawWalkButton(canvas, r, VIEW_CONTROLS[i], i == activeViewButton);
+        }
+
+        paint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    private void drawViewPowerButton(Canvas canvas) {
+        float width = dp(106);
+        float height = dp(42);
+        viewPowerRect.set(viewMediaRect.right - width - dp(12), viewMediaRect.top + dp(12),
+                viewMediaRect.right - dp(12), viewMediaRect.top + dp(12) + height);
+
+        paint.setColor(gameViewEnabled ? Color.rgb(73, 160, 120) : Color.rgb(31, 36, 41));
+        canvas.drawRoundRect(viewPowerRect, dp(7), dp(7), paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(2));
+        paint.setColor(gameViewEnabled ? Color.WHITE : Color.rgb(126, 136, 146));
+        canvas.drawRoundRect(viewPowerRect, dp(7), dp(7), paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setTextSize(dp(15));
+        paint.setFakeBoldText(true);
+        paint.setColor(gameViewEnabled ? Color.rgb(6, 22, 17) : Color.rgb(218, 226, 233));
+        canvas.drawText(gameViewEnabled ? "View On" : "View Off", viewPowerRect.centerX(), viewPowerRect.centerY() + dp(5), paint);
+        paint.setFakeBoldText(false);
+        paint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    private void drawViewStick(Canvas canvas) {
+        boolean active = activeViewStickPointerId >= 0;
+        paint.setColor(active ? Color.rgb(37, 43, 49) : Color.rgb(23, 30, 36));
+        canvas.drawCircle(viewStickCenterX, viewStickCenterY, viewStickRect.width() / 2f, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(2));
+        paint.setColor(active ? Color.WHITE : Color.rgb(73, 160, 120));
+        canvas.drawCircle(viewStickCenterX, viewStickCenterY, viewStickRect.width() / 2f, paint);
+        canvas.drawCircle(viewStickCenterX, viewStickCenterY, viewStickRect.width() * 0.23f, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        paint.setColor(active ? Color.rgb(73, 160, 120) : Color.rgb(45, 56, 62));
+        canvas.drawCircle(viewStickKnobX, viewStickKnobY, viewStickRect.width() * 0.20f, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(2));
+        paint.setColor(Color.rgb(232, 236, 239));
+        canvas.drawCircle(viewStickKnobX, viewStickKnobY, viewStickRect.width() * 0.20f, paint);
+        paint.setStyle(Paint.Style.FILL);
     }
 
     private String throttleReadout(float value) {
@@ -2047,9 +2360,169 @@ public final class TrainDeckView extends View {
         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
     }
 
+    private boolean handleViewDown(float x, float y, int pointerId) {
+        if (viewPowerRect.contains(x, y)) {
+            toggleGameView();
+            return true;
+        }
+
+        int button = hitViewButton(x, y);
+        if (button >= 0) {
+            releaseViewButton();
+            activeViewButton = button;
+            activeViewButtonPointerId = pointerId;
+            WalkControl control = VIEW_CONTROLS[button];
+            if (callback != null) {
+                callback.onButtonDown(button, new DeckProfile.ButtonDef(control.label, control.command));
+            }
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            invalidate();
+            return true;
+        }
+
+        if (viewStickRect.contains(x, y)) {
+            activeViewStickPointerId = pointerId;
+            updateViewStick(x, y);
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            invalidate();
+            return true;
+        }
+
+        if (viewMediaRect.contains(x, y)) {
+            if (!gameViewEnabled) {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                return true;
+            }
+
+            activeViewLookPointerId = pointerId;
+            lastViewLookX = x;
+            lastViewLookY = y;
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            invalidate();
+            return true;
+        }
+
+        return true;
+    }
+
+    private boolean handleViewMove(MotionEvent event) {
+        if (activeViewStickPointerId >= 0) {
+            int stickIndex = event.findPointerIndex(activeViewStickPointerId);
+            if (stickIndex >= 0) {
+                updateViewStick(event.getX(stickIndex), event.getY(stickIndex));
+            }
+        }
+
+        if (activeViewLookPointerId >= 0) {
+            int lookIndex = event.findPointerIndex(activeViewLookPointerId);
+            if (lookIndex >= 0) {
+                float x = event.getX(lookIndex);
+                float y = event.getY(lookIndex);
+                float dx = (x - lastViewLookX) * VIEW_LOOK_SENSITIVITY;
+                float dy = (y - lastViewLookY) * VIEW_LOOK_SENSITIVITY;
+                lastViewLookX = x;
+                lastViewLookY = y;
+                if (callback != null && (Math.abs(dx) >= 0.5f || Math.abs(dy) >= 0.5f)) {
+                    callback.onPointerMoved(dx, dy);
+                }
+            }
+        }
+
+        invalidate();
+        return true;
+    }
+
+    private void handleViewPointerUp(int pointerId) {
+        releaseViewPointer(pointerId);
+    }
+
+    private void releaseViewPointer(int pointerId) {
+        if (pointerId == activeViewButtonPointerId) {
+            releaseViewButton();
+        }
+        if (pointerId == activeViewStickPointerId) {
+            activeViewStickPointerId = -1;
+            viewStickKnobX = viewStickCenterX;
+            viewStickKnobY = viewStickCenterY;
+            releaseViewMovement();
+        }
+        if (pointerId == activeViewLookPointerId) {
+            activeViewLookPointerId = -1;
+        }
+    }
+
+    private void releaseViewControls() {
+        releaseViewButton();
+        releaseViewMovement();
+        activeViewStickPointerId = -1;
+        activeViewLookPointerId = -1;
+        viewStickKnobX = viewStickCenterX;
+        viewStickKnobY = viewStickCenterY;
+    }
+
+    private void releaseViewButton() {
+        if (activeViewButton >= 0 && activeViewButton < VIEW_CONTROLS.length && callback != null) {
+            WalkControl control = VIEW_CONTROLS[activeViewButton];
+            callback.onButtonUp(activeViewButton, new DeckProfile.ButtonDef(control.label, control.command));
+        }
+        activeViewButton = -1;
+        activeViewButtonPointerId = -1;
+    }
+
+    private void updateViewStick(float x, float y) {
+        float radius = Math.max(dp(36), viewStickRect.width() * 0.42f);
+        float dx = x - viewStickCenterX;
+        float dy = y - viewStickCenterY;
+        float distance = (float) Math.sqrt(dx * dx + dy * dy);
+        if (distance > radius && distance > 0f) {
+            float scale = radius / distance;
+            dx *= scale;
+            dy *= scale;
+        }
+
+        viewStickKnobX = viewStickCenterX + dx;
+        viewStickKnobY = viewStickCenterY + dy;
+        float nx = dx / radius;
+        float ny = dy / radius;
+        viewForwardHeld = setViewCommand("Forward", "walk_forward", ny < -VIEW_STICK_DEADBAND, viewForwardHeld);
+        viewBackHeld = setViewCommand("Back", "walk_back", ny > VIEW_STICK_DEADBAND, viewBackHeld);
+        viewLeftHeld = setViewCommand("Left", "walk_left", nx < -VIEW_STICK_DEADBAND, viewLeftHeld);
+        viewRightHeld = setViewCommand("Right", "walk_right", nx > VIEW_STICK_DEADBAND, viewRightHeld);
+    }
+
+    private void releaseViewMovement() {
+        viewForwardHeld = setViewCommand("Forward", "walk_forward", false, viewForwardHeld);
+        viewBackHeld = setViewCommand("Back", "walk_back", false, viewBackHeld);
+        viewLeftHeld = setViewCommand("Left", "walk_left", false, viewLeftHeld);
+        viewRightHeld = setViewCommand("Right", "walk_right", false, viewRightHeld);
+    }
+
+    private boolean setViewCommand(String label, String command, boolean held, boolean current) {
+        if (held == current || callback == null) {
+            return held;
+        }
+
+        DeckProfile.ButtonDef def = new DeckProfile.ButtonDef(label, command);
+        if (held) {
+            callback.onButtonDown(-1, def);
+        } else {
+            callback.onButtonUp(-1, def);
+        }
+        return held;
+    }
+
     private int hitWalkButton(float x, float y) {
         for (int i = 0; i < WALK_CONTROLS.length; i++) {
             if (!walkButtonRects[i].isEmpty() && walkButtonRects[i].contains(x, y)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int hitViewButton(float x, float y) {
+        for (int i = 0; i < VIEW_CONTROLS.length; i++) {
+            if (!viewButtonRects[i].isEmpty() && viewButtonRects[i].contains(x, y)) {
                 return i;
             }
         }
@@ -2078,6 +2551,7 @@ public final class TrainDeckView extends View {
         clearCommandHold();
         clearEmergencyHold();
         releaseWalkControls();
+        releaseViewControls();
         rearrangeMode = false;
         rearrangeSelectedButton = -1;
         if (activeButton >= 0 && profile != null && activeButton < profile.activeButtons().size() && callback != null) {
@@ -2087,6 +2561,18 @@ public final class TrainDeckView extends View {
         activeAxis = -1;
         throttleNeutralDetentActive = false;
         deckMode = mode;
+        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        invalidate();
+    }
+
+    private void toggleGameView() {
+        gameViewEnabled = !gameViewEnabled;
+        if (!gameViewEnabled) {
+            setGameFrame(null);
+        }
+        if (callback != null) {
+            callback.onGameViewToggled(gameViewEnabled);
+        }
         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         invalidate();
     }

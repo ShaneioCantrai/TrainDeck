@@ -1,7 +1,7 @@
 # TrainDeck Architecture And Roadmap
 
-TrainDeck is currently focused on Train Sim World, but the project should be
-kept as a reusable train-sim control surface rather than a one-game helper.
+TrainDeck now ships adapters for Train Sim World, Open Rails, and openBVE. The
+project remains a reusable train-sim control surface rather than a one-game helper.
 
 The intended shape is:
 
@@ -9,7 +9,7 @@ The intended shape is:
 Android deck UI -> TrainDeck bridge protocol -> Bridge core -> Game adapter
 ```
 
-TSW is the first game adapter. The tablet and Fold UI, deck pages, walk deck,
+TSW was the first game adapter. The tablet and Fold UI, deck pages, walk deck,
 touchpad, button state, status indicator, and options menu should stay as
 portable as possible.
 
@@ -18,8 +18,10 @@ portable as possible.
 ### Android Deck UI
 
 The Android app should remain game-agnostic where possible. It owns the touch
-experience: cab levers, deck pages, Easy mode, Walk mode, touchpad, status, and
-local button editing.
+experience: cab levers, cab-scoped deck pages, Easy mode, Walk mode, touchpad,
+status, and local button editing. Decks are keyed by an opaque identity supplied
+by the active game adapter, so the Android storage layer does not need to know
+TSW actor naming rules.
 
 The UI should send intent-level commands such as `horn`, `door_left`,
 `reverser`, `throttle`, `master_key`, or `power_change_ctrl`. It should avoid
@@ -45,6 +47,12 @@ input, mouse input, configuration files, or a mix of those methods.
 Adapters should expose capabilities back to the deck so unsupported controls can
 be disabled or marked `N/A` for the current cab.
 
+Adapters also expose a stable deck identity for the active vehicle. TrainDeck
+withholds identity while a simulator is loading or the actor is unknown, and the
+tablet retains its current layout until a valid replacement is ready. A newly
+seen identity is seeded from the preserved user template; later edits remain
+isolated to that vehicle's deck.
+
 ## Candidate Simulators
 
 ### Train Sim World
@@ -58,13 +66,17 @@ Train Simulator Classic is the next major commercial target to investigate. The
 likely first path is keyboard and profile-driven control, unless a better
 supported API, plugin path, or cab-control access method is found.
 
-### Open-Source Train Sims
+### Open Rails
 
-Open Rails and other open-source train simulators are attractive future targets
-because their internals are inspectable and may allow cleaner integrations.
-Their onboarding and learning curves can be rough, so TrainDeck could also act
-as a gentler control and teaching layer: Easy decks, cab-specific startup flows,
-guided macros, and clearer control labels.
+The Open Rails adapter uses its loopback-only built-in web API for cab discovery,
+absolute controls, and telemetry. It publishes identity only after a driveable
+cab exposes a concrete control schema.
+
+### openBVE
+
+The openBVE adapter uses the official input-device API and a current-user-only
+named pipe. The plugin publishes exact loaded-train identity, direct notch/button
+input, and telemetry; unknown identity fails closed so layouts cannot collide.
 
 ## Profile Direction
 

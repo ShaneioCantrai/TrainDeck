@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.3.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +9,7 @@ $releaseDir = Join-Path $root "dist\release"
 $bridgeDir = Join-Path $releaseDir "TrainDeckBridge-win-x64"
 $packagesDir = Join-Path $releaseDir "packages"
 $bridgeProject = Join-Path $root "windows\TrainDeck.BridgeApp\TrainDeck.BridgeApp.csproj"
+$openBvePluginProject = Join-Path $root "windows\TrainDeck.OpenBvePlugin\TrainDeck.OpenBvePlugin.csproj"
 $androidDir = Join-Path $root "android"
 $installerScript = Join-Path $root "installer\TrainDeckBridge.iss"
 
@@ -17,9 +18,17 @@ if (Test-Path $bridgeDir) {
     Remove-Item -LiteralPath $bridgeDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $bridgeDir | Out-Null
-Get-ChildItem -LiteralPath $packagesDir -File | Remove-Item -Force
+# Keep older versioned packages as rollback/test evidence. Individual outputs for
+# this version are replaced below, and SHA256SUMS is regenerated for the set.
 
+dotnet build $openBvePluginProject -c Release
 dotnet publish $bridgeProject -c Release -r win-x64 --self-contained false -o $bridgeDir
+
+$openBvePluginDir = Join-Path $bridgeDir "plugins\openbve"
+New-Item -ItemType Directory -Force -Path $openBvePluginDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $root "windows\TrainDeck.OpenBvePlugin\bin\Release\TrainDeck.OpenBvePlugin.dll") -Destination $openBvePluginDir -Force
+Copy-Item -LiteralPath (Join-Path $root "windows\TrainDeck.OpenBvePlugin\README.md") -Destination $openBvePluginDir -Force
+Copy-Item -LiteralPath (Join-Path $root "windows\TrainDeck.OpenBvePlugin\AUDIT.md") -Destination $openBvePluginDir -Force
 
 foreach ($name in @("README.md", "LICENSE", "CONTRIBUTING.md")) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination (Join-Path $bridgeDir $name) -Force

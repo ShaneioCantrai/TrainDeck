@@ -22,6 +22,66 @@ public final class DeckProfile {
             return defaults();
         }
 
+        DeckProfile parsed = fromJson(raw);
+        return parsed == null ? defaults() : parsed;
+    }
+
+    public void save(SharedPreferences prefs) {
+        String json = toJson();
+        if (json != null) {
+            prefs.edit().putString(PREF_KEY, json).apply();
+        }
+    }
+
+    /** Returns a fully independent copy suitable for seeding a new cab deck. */
+    public DeckProfile copy() {
+        DeckProfile copy = new DeckProfile();
+        copy.activePage = activePage;
+        for (PageDef page : pages) {
+            List<ButtonDef> buttons = new ArrayList<>();
+            for (ButtonDef button : page.buttons) {
+                buttons.add(new ButtonDef(button.label, button.command));
+            }
+            copy.pages.add(new PageDef(page.label, buttons));
+        }
+        ensureDefaultPages(copy);
+        copy.activePage = clampPage(copy.activePage, copy.pages.size());
+        return copy;
+    }
+
+    /** Serializes this profile without mutating it. */
+    public String toJson() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("version", 2);
+            root.put("activePage", clampPage(activePage, pages.size()));
+            JSONArray pageArray = new JSONArray();
+            for (PageDef page : pages) {
+                JSONObject pageJson = new JSONObject();
+                pageJson.put("label", page.label);
+                JSONArray buttonArray = new JSONArray();
+                for (ButtonDef button : page.buttons) {
+                    JSONObject item = new JSONObject();
+                    item.put("label", button.label);
+                    item.put("command", button.command);
+                    buttonArray.put(item);
+                }
+                pageJson.put("buttons", buttonArray);
+                pageArray.put(pageJson);
+            }
+            root.put("pages", pageArray);
+            return root.toString();
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    /** Parses current and legacy one-page formats. Invalid data returns null. */
+    public static DeckProfile fromJson(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+
         try {
             DeckProfile profile = new DeckProfile();
             JSONObject root = new JSONObject(raw);
@@ -47,33 +107,7 @@ public final class DeckProfile {
             profile.activePage = 0;
             return profile;
         } catch (JSONException ex) {
-            return defaults();
-        }
-    }
-
-    public void save(SharedPreferences prefs) {
-        try {
-            JSONObject root = new JSONObject();
-            root.put("version", 2);
-            root.put("activePage", activePage);
-            JSONArray pageArray = new JSONArray();
-            for (PageDef page : pages) {
-                JSONObject pageJson = new JSONObject();
-                pageJson.put("label", page.label);
-                JSONArray buttonArray = new JSONArray();
-                for (ButtonDef button : page.buttons) {
-                    JSONObject item = new JSONObject();
-                    item.put("label", button.label);
-                    item.put("command", button.command);
-                    buttonArray.put(item);
-                }
-                pageJson.put("buttons", buttonArray);
-                pageArray.put(pageJson);
-            }
-            root.put("pages", pageArray);
-            prefs.edit().putString(PREF_KEY, root.toString()).apply();
-        } catch (JSONException ignored) {
-            // Should not happen with simple strings, and the current in-memory deck still works.
+            return null;
         }
     }
 

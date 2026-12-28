@@ -10,6 +10,37 @@ static class Program
             return await SnapshotCabAsync();
         }
 
+        if (args.Any(arg => string.Equals(arg, "--ensure-tsw-api", StringComparison.OrdinalIgnoreCase)))
+        {
+            TswSteamLauncher.EnsureHttpApiLaunchOption();
+            return TswSteamLauncher.GetLaunchOptionStatus().Enabled ? 0 : 1;
+        }
+
+        if (args.Any(arg => string.Equals(arg, "--install-openbve-plugin", StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                var result = OpenBvePluginInstaller.InstallPlugin();
+                var logDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TrainDeck");
+                Directory.CreateDirectory(logDirectory);
+                File.AppendAllText(Path.Combine(logDirectory, "bridge.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [INFO] {result}{Environment.NewLine}");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    var logDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TrainDeck");
+                    Directory.CreateDirectory(logDirectory);
+                    File.AppendAllText(Path.Combine(logDirectory, "bridge.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [ERROR] openBVE plugin install failed: {ex.Message}{Environment.NewLine}");
+                }
+                catch
+                {
+                }
+                return 1;
+            }
+        }
+
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());
         return 0;
