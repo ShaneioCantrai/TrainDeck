@@ -10,6 +10,13 @@ It has two parts:
 
 TrainDeck is an unofficial community project. It is not affiliated with or endorsed by Dovetail Games.
 
+> **Enjoying TrainDeck? Tell me what you'd like next.**
+> If there's a feature, a locomotive or an improvement you'd like to see, please
+> reach out. [Request a feature](https://github.com/ShaneioCantrai/TrainDeck/issues/new?template=feature_request.yml)
+> or [start a discussion](https://github.com/ShaneioCantrai/TrainDeck/discussions/categories/ideas).
+> No GitHub account? Email [traindeck@maplevibe.ca](mailto:traindeck@maplevibe.ca).
+> I can't promise everything, but I'd like to hear it.
+
 ## Current Status
 
 TrainDeck is currently tested against Train Sim World 6. It should be adaptable to Train Sim World 5 where the same HTTP API is available.
