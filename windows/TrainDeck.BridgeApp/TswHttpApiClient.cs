@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -19,10 +21,24 @@ internal sealed class TswHttpApiClient : IDisposable
     private readonly Action<string> log;
     private readonly TswHttpApiAxisMapper axisMapper;
     private readonly Dictionary<string, DateTimeOffset> interactingControls = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object interactingSync = new();
+    private readonly object writeSync = new();
+    private readonly LinkedList<TswQueuedWrite> writeQueue = new();
+    private readonly SemaphoreSlim writeSignal = new(0);
+    private readonly object capabilitySync = new();
+    private readonly Dictionary<string, TswHttpApiActorCapabilities> capabilityCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object statusSync = new();
     private CancellationTokenSource? cts;
+    private CancellationTokenSource? writeCts;
+    private Task? writeTask;
+    private Task? probeTask;
     private string? apiKey;
     private string statusText = "not checked";
+    private string? capabilityContextKey;
+    private string? interactingContextKey;
+    private TswHttpApiInfo? apiInfo;
+    private TswDeckIdentity? currentDeckIdentity;
+    private bool disposed;
 
     public TswHttpApiClient(Action<string> log)
     {
@@ -33,7 +49,31 @@ internal sealed class TswHttpApiClient : IDisposable
     public event EventHandler<TswHttpApiStatusEventArgs>? StatusChanged;
 
     public bool IsReady { get; private set; }
-    public bool HasActiveActor { get; private set; }
+    public bool HasActiveActor => CurrentDeckIdentity is not null;
+    public TswDeckIdentity? CurrentDeckIdentity
+    {
+        get
+        {
+            lock (statusSync)
+            {
+                return currentDeckIdentity;
+            }
+        }
+    }
+    public TswHttpApiInfo? ApiInfo
+    {
+        get
+        {
+            lock (statusSync)
+            {
+                return apiInfo;
+            }
+        }
+    }
+    public string? GameName => ApiInfo?.GameName;
+    public string? GameBuildNumber => ApiInfo?.GameBuildNumber;
+    public string? APIVersion => ApiInfo?.ApiVersion;
+    public string? GameInstanceID => ApiInfo?.GameInstanceId;
     public string StatusText
     {
         get
@@ -47,21 +87,72 @@ internal sealed class TswHttpApiClient : IDisposable
 
     public void Start()
     {
+        if (disposed)
+        {
+            throw new ObjectDisposedException(nameof(TswHttpApiClient));
+        }
+
         if (cts is not null)
         {
             return;
         }
 
-        cts = new CancellationTokenSource();
-        _ = Task.Run(() => ProbeLoopAsync(cts.Token));
+        var probeSource = new CancellationTokenSource();
+        var writeSource = new CancellationTokenSource();
+        cts = probeSource;
+        writeCts = writeSource;
+        writeTask = Task.Run(() => WriteLoopAsync(writeSource.Token));
+        probeTask = Task.Run(() => ProbeLoopAsync(probeSource.Token));
     }
 
     public void Stop()
     {
-        cts?.Cancel();
-        cts?.Dispose();
+        var probeCts = cts;
+        var currentWriteCts = writeCts;
         cts = null;
-        HasActiveActor = false;
+        writeCts = null;
+        probeCts?.Cancel();
+        currentWriteCts?.Cancel();
+        try
+        {
+            writeSignal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        if (writeTask is { } task)
+        {
+            try
+            {
+                task.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+
+        if (probeTask is { } probe)
+        {
+            try
+            {
+                probe.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+
+        probeCts?.Dispose();
+        currentWriteCts?.Dispose();
+        writeTask = null;
+        probeTask = null;
+        CancelQueuedWrites();
+        lock (interactingSync)
+        {
+            interactingControls.Clear();
+        }
+        SetCurrentDeckIdentity(null);
         UpdateStatus(false, "stopped");
     }
 
@@ -92,88 +183,206 @@ internal sealed class TswHttpApiClient : IDisposable
 
     public async Task SendAxisAsync(TswHttpApiAxisCommand command)
     {
-        if (!IsReady || string.IsNullOrWhiteSpace(apiKey))
-        {
-            return;
-        }
-
         try
         {
-            foreach (var output in command.Outputs)
-            {
-                await EnsureInteractingAsync(output.ControlName, CancellationToken.None);
-                await PatchAsync(
-                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(output.ControlName)}.InputValue?Value={output.Value.ToString("0.000000", CultureInfo.InvariantCulture)}",
-                    CancellationToken.None);
-            }
+            await EnqueueWriteAsync(command).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            UpdateStatus(false, $"API send failed: {ex.Message}");
+            // Stop/Dispose intentionally cancels pending writes; callers may keep
+            // using the existing fire-and-forget Send* contract during shutdown.
         }
     }
 
     public async Task SendButtonAsync(TswHttpApiButtonCommand command)
     {
-        if (!IsReady || string.IsNullOrWhiteSpace(apiKey))
-        {
-            return;
-        }
-
         try
         {
-            foreach (var step in command.Steps)
+            await EnqueueWriteAsync(command).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private Task EnqueueWriteAsync(TswHttpApiAxisCommand command)
+    {
+        if (!IsReady || string.IsNullOrWhiteSpace(apiKey))
+        {
+            return Task.CompletedTask;
+        }
+
+        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (writeSync)
+        {
+            if (writeCts is null || writeCts.IsCancellationRequested)
             {
-                if (step.DelayBeforeMs > 0)
+                completion.TrySetCanceled();
+            }
+            else if (writeQueue.Last?.Value is { Kind: TswQueuedWriteKind.Axis } tail)
+            {
+                tail.MergeAxis(command, completion);
+            }
+            else
+            {
+                writeQueue.AddLast(TswQueuedWrite.ForAxis(command, completion));
+                writeSignal.Release();
+            }
+        }
+
+        return completion.Task;
+    }
+
+    private Task EnqueueWriteAsync(TswHttpApiButtonCommand command)
+    {
+        if (!IsReady || string.IsNullOrWhiteSpace(apiKey))
+        {
+            return Task.CompletedTask;
+        }
+
+        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (writeSync)
+        {
+            if (writeCts is null || writeCts.IsCancellationRequested)
+            {
+                completion.TrySetCanceled();
+            }
+            else
+            {
+                writeQueue.AddLast(TswQueuedWrite.ForButton(command, completion));
+                writeSignal.Release();
+            }
+        }
+
+        return completion.Task;
+    }
+
+    private async Task WriteLoopAsync(CancellationToken token)
+    {
+        try
+        {
+            while (true)
+            {
+                await writeSignal.WaitAsync(token).ConfigureAwait(false);
+                TswQueuedWrite? write;
+                lock (writeSync)
                 {
-                    await Task.Delay(step.DelayBeforeMs);
+                    write = writeQueue.First?.Value;
+                    if (write is not null)
+                    {
+                        writeQueue.RemoveFirst();
+                    }
                 }
 
-                await EnsureInteractingAsync(step.ControlName, CancellationToken.None);
-                if (step.CycleValues.Count > 0)
+                if (write is null)
                 {
-                    var current = await TryGetDoubleValueAsync(
-                        $"/get/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.Function.GetNormalisedInputValue",
-                        "ReturnValue",
-                        CancellationToken.None)
-                        ?? await TryGetDoubleValueAsync(
-                            $"/get/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue",
-                            "InputValue",
-                            CancellationToken.None);
-                    var nextValue = NextCycleValue(step.CycleValues, current);
-                    await PatchAsync(
-                        $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={nextValue.ToString("0.000000", CultureInfo.InvariantCulture)}",
-                        CancellationToken.None);
-                    if (step.DelayAfterMs > 0)
-                    {
-                        await Task.Delay(step.DelayAfterMs);
-                    }
-
                     continue;
                 }
 
-                await PatchAsync(
-                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={step.Value.ToString("0.000000", CultureInfo.InvariantCulture)}",
-                    CancellationToken.None);
-
-                    if (step.HoldMs > 0)
+                try
+                {
+                    if (write.Kind == TswQueuedWriteKind.Axis)
                     {
-                        await Task.Delay(step.HoldMs);
-                        var releaseValue = step.ReleaseValue ?? 0;
-                        await PatchAsync(
-                            $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={releaseValue.ToString("0.000000", CultureInfo.InvariantCulture)}",
-                            CancellationToken.None);
+                        await ExecuteAxisAsync(write.Axis!, token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await ExecuteButtonAsync(write.Button!, token).ConfigureAwait(false);
                     }
 
-                if (step.DelayAfterMs > 0)
+                    write.Complete();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
-                    await Task.Delay(step.DelayAfterMs);
+                    write.Cancel();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    write.Fail(ex);
+                    UpdateStatus(false, write.Kind == TswQueuedWriteKind.Axis
+                        ? $"API send failed: {ex.Message}"
+                        : $"API button failed: {ex.Message}");
                 }
             }
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            UpdateStatus(false, $"API button failed: {ex.Message}");
+        }
+        finally
+        {
+            CancelQueuedWrites();
+        }
+    }
+
+    private async Task ExecuteAxisAsync(TswHttpApiAxisCommand command, CancellationToken token)
+    {
+        foreach (var output in command.Outputs)
+        {
+            await EnsureInteractingAsync(output.ControlName, token).ConfigureAwait(false);
+            await PatchAsync(
+                $"/set/CurrentDrivableActor/{Uri.EscapeDataString(output.ControlName)}.InputValue?Value={output.Value.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                token).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ExecuteButtonAsync(TswHttpApiButtonCommand command, CancellationToken token)
+    {
+        foreach (var step in command.Steps)
+        {
+            if (step.DelayBeforeMs > 0)
+            {
+                await Task.Delay(step.DelayBeforeMs, token).ConfigureAwait(false);
+            }
+
+            await EnsureInteractingAsync(step.ControlName, token).ConfigureAwait(false);
+            if (step.CycleValues.Count > 0)
+            {
+                var current = await TryGetDoubleValueAsync(
+                    $"/get/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.Function.GetNormalisedInputValue",
+                    "ReturnValue",
+                    token).ConfigureAwait(false)
+                    ?? await TryGetDoubleValueAsync(
+                        $"/get/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue",
+                        "InputValue",
+                        token).ConfigureAwait(false);
+                var nextValue = NextCycleValue(step.CycleValues, current);
+                await PatchAsync(
+                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={nextValue.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                    token).ConfigureAwait(false);
+            }
+            else
+            {
+                await PatchAsync(
+                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={step.Value.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                    token).ConfigureAwait(false);
+
+                if (step.HoldMs > 0)
+                {
+                    await Task.Delay(step.HoldMs, token).ConfigureAwait(false);
+                    var releaseValue = step.ReleaseValue ?? 0;
+                    await PatchAsync(
+                        $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={releaseValue.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                        token).ConfigureAwait(false);
+                }
+            }
+
+            if (step.DelayAfterMs > 0)
+            {
+                await Task.Delay(step.DelayAfterMs, token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void CancelQueuedWrites()
+    {
+        lock (writeSync)
+        {
+            while (writeQueue.First is { } first)
+            {
+                writeQueue.RemoveFirst();
+                first.Value.Cancel();
+            }
         }
     }
 
@@ -299,7 +508,7 @@ internal sealed class TswHttpApiClient : IDisposable
                 Dra: await Input("DRA"),
                 BrakeHold: await Input("BrakeHold"),
                 DoorReleaseLeft: await Input("DoorRelease_L"),
-                DoorReleaseRight: await Input("DoorsRelease_R"),
+                DoorReleaseRight: await Input("DoorRelease_R"),
                 TpwsBrakeDemand: await Input("TPWS_BrakeDemand"));
         }
         catch
@@ -394,6 +603,11 @@ internal sealed class TswHttpApiClient : IDisposable
             if (autoMap.Changed)
             {
                 axisMapper.ReloadProfiles(actor, cab);
+                SetCurrentDeckIdentity(TswDeckIdentity.Create(
+                    actor,
+                    cab,
+                    axisMapper.CurrentProfileId,
+                    axisMapper.CurrentProfileName));
             }
 
             var throttleHints = controls
@@ -440,36 +654,50 @@ internal sealed class TswHttpApiClient : IDisposable
         apiKey = FindApiKey();
         if (string.IsNullOrWhiteSpace(apiKey))
         {
-            HasActiveActor = false;
+            SetCurrentDeckIdentity(null);
+            SetApiInfo(null);
             UpdateStatus(false, "missing CommAPIKey.txt");
             return;
         }
 
         try
         {
-            var data = await GetJsonAsync("/get/CurrentDrivableActor.ObjectClass", token);
-            var actor = "";
-            if (data.RootElement.TryGetProperty("Values", out var values)
-                && values.TryGetProperty("ObjectClass", out var objectClass))
-            {
-                actor = objectClass.GetString() ?? "";
-            }
+            var info = await TryGetApiInfoAsync(token).ConfigureAwait(false);
+            SetApiInfo(info);
+            using var data = await GetJsonAsync("/get/CurrentDrivableActor.ObjectClass", token);
+            var actor = TryReadString(data.RootElement, "ObjectClass", "") ?? "";
+            HoldDeckIdentityIfContextChanged(actor, null);
 
             var cab = await TryGetActiveCabAsync(token);
+            HoldDeckIdentityIfContextChanged(actor, cab);
+            UpdateCapabilityContext(actor, cab, info);
+            await GetActorCapabilitiesAsync(actor, cab, token).ConfigureAwait(false);
             axisMapper.SetContext(actor, cab);
-            var profile = axisMapper.CurrentProfileName;
+            var identity = TswDeckIdentity.Create(
+                actor,
+                cab,
+                axisMapper.CurrentProfileId,
+                axisMapper.CurrentProfileName);
+            SetCurrentDeckIdentity(identity);
+            var profile = $"{axisMapper.CurrentProfileName} ({axisMapper.CurrentProfileId})";
             var actorText = string.IsNullOrWhiteSpace(actor) ? "connected" : $"connected: {actor}";
-            HasActiveActor = !string.IsNullOrWhiteSpace(actor);
-            UpdateStatus(true, $"{actorText} | profile: {profile}");
+            var cabText = string.IsNullOrWhiteSpace(cab) ? "cab: unknown" : $"cab: {cab}";
+            var infoText = info is null
+                ? "API info unavailable"
+                : $"{info.GameName} {info.GameBuildNumber} API {info.ApiVersion}".Trim();
+            var deckText = identity is null ? "deck: held" : $"deck: {identity.DeckKey}";
+            UpdateStatus(true, $"{actorText} | {cabText} | {infoText} | profile: {profile} | {deckText}");
         }
         catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
-            HasActiveActor = false;
+            SetCurrentDeckIdentity(null);
+            SetApiInfo(null);
             UpdateStatus(false, "bad API key");
         }
         catch (Exception ex)
         {
-            HasActiveActor = false;
+            SetCurrentDeckIdentity(null);
+            SetApiInfo(null);
             if (ex.Message.Contains("actively refused", StringComparison.OrdinalIgnoreCase))
             {
                 UpdateStatus(false, TswSteamLauncher.IsTrainSimWorldRunning()
@@ -485,35 +713,264 @@ internal sealed class TswHttpApiClient : IDisposable
     private async Task EnsureInteractingAsync(string control, CancellationToken token)
     {
         var now = DateTimeOffset.UtcNow;
-        if (interactingControls.TryGetValue(control, out var last) && now - last < TimeSpan.FromSeconds(8))
+        lock (interactingSync)
+        {
+            if (interactingControls.TryGetValue(control, out var last) && now - last < TimeSpan.FromSeconds(8))
+            {
+                return;
+            }
+        }
+
+        await PatchAsync($"/set/CurrentDrivableActor/{Uri.EscapeDataString(control)}.Interacting?Value=1.000000", token);
+        lock (interactingSync)
+        {
+            interactingControls[control] = now;
+        }
+    }
+
+    private async Task<TswHttpApiInfo?> TryGetApiInfoAsync(CancellationToken token)
+    {
+        try
+        {
+            using var data = await GetJsonAsync("/info", token).ConfigureAwait(false);
+            return ParseApiInfo(data.RootElement);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            log("TSW /info is not available on this API build; continuing with legacy discovery.");
+            return null;
+        }
+        catch (JsonException)
+        {
+            log("TSW /info returned invalid JSON; continuing with legacy discovery.");
+            return null;
+        }
+    }
+
+    internal static TswHttpApiInfo ParseApiInfo(JsonElement root)
+    {
+        var meta = root.TryGetProperty("Meta", out var metaValue)
+                && metaValue.ValueKind == JsonValueKind.Object
+            ? metaValue
+            : default;
+        string ReadInfo(params string[] names)
+            => (meta.ValueKind == JsonValueKind.Object ? TryReadString(meta, names) : null)
+                ?? TryReadString(root, names)
+                ?? "";
+        return new TswHttpApiInfo(
+            ReadInfo("GameName", "Game"),
+            ReadInfo("GameBuildNumber", "BuildNumber", "Build"),
+            ReadInfo("APIVersion", "ApiVersion", "API Version"),
+            ReadInfo("GameInstanceID", "GameInstanceId", "InstanceID"));
+    }
+
+    private async Task<TswHttpApiActorCapabilities?> GetActorCapabilitiesAsync(string actor, string cab, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(actor))
+        {
+            return null;
+        }
+
+        var build = ApiInfo?.GameBuildNumber ?? "unknown";
+        var instance = ApiInfo?.GameInstanceId ?? "unknown";
+        var key = MakeCapabilityKey(actor, build, instance, cab);
+        lock (capabilitySync)
+        {
+            if (capabilityCache.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+        }
+
+        using var list = await GetJsonAsync("/list/CurrentDrivableActor", token).ConfigureAwait(false);
+        var nodes = ParseCapabilityNodes(list.RootElement);
+        var capabilities = new TswHttpApiActorCapabilities(actor, build, instance, cab, nodes);
+        lock (capabilitySync)
+        {
+            capabilityCache[key] = capabilities;
+        }
+
+        return capabilities;
+    }
+
+    private void UpdateCapabilityContext(string actor, string cab, TswHttpApiInfo? info)
+    {
+        var key = MakeCapabilityKey(
+            actor,
+            info?.GameBuildNumber ?? "unknown",
+            info?.GameInstanceId ?? "unknown",
+            cab);
+        var contextChanged = false;
+        lock (capabilitySync)
+        {
+            if (!string.Equals(capabilityContextKey, key, StringComparison.OrdinalIgnoreCase))
+            {
+                capabilityCache.Clear();
+                capabilityContextKey = key;
+                contextChanged = true;
+            }
+        }
+
+        if (contextChanged || !string.Equals(interactingContextKey, key, StringComparison.OrdinalIgnoreCase))
+        {
+            lock (interactingSync)
+            {
+                interactingControls.Clear();
+            }
+            interactingContextKey = key;
+        }
+    }
+
+    private void SetApiInfo(TswHttpApiInfo? info)
+    {
+        lock (statusSync)
+        {
+            apiInfo = info;
+        }
+    }
+
+    private void SetCurrentDeckIdentity(TswDeckIdentity? identity)
+    {
+        TswDeckIdentity? previous;
+        lock (statusSync)
+        {
+            previous = currentDeckIdentity;
+            currentDeckIdentity = identity;
+        }
+
+        if (Equals(previous, identity))
         {
             return;
         }
 
-        await PatchAsync($"/set/CurrentDrivableActor/{Uri.EscapeDataString(control)}.Interacting?Value=1.000000", token);
-        interactingControls[control] = now;
+        if (identity is null)
+        {
+            if (previous is not null)
+            {
+                log($"TSW cab identity unavailable; tablet deck remains on {previous.DeckKey} until another actor is detected.");
+            }
+            return;
+        }
+
+        log($"TSW cab identity: actor={identity.ActorClass}; cab={identity.Cab}; deck={identity.DeckKey}; profile={identity.ProfileName} ({identity.ProfileId}).");
+    }
+
+    private void HoldDeckIdentityIfContextChanged(string actorClass, string? cab)
+    {
+        var current = CurrentDeckIdentity;
+        if (current is null)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(actorClass)
+            || !string.Equals(current.ActorClass, actorClass.Trim(), StringComparison.Ordinal)
+            || (cab is not null && !string.Equals(current.Cab, cab.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            SetCurrentDeckIdentity(null);
+        }
+    }
+
+    internal static string MakeCapabilityKey(string actor, string build, string instance, string cab)
+        => $"{actor}|{build}|{instance}|{cab}";
+
+    internal static IReadOnlyList<TswHttpApiNode> ParseCapabilityNodes(JsonElement root)
+    {
+        var parsed = new Dictionary<string, TswHttpApiNode>(StringComparer.OrdinalIgnoreCase);
+        AddCapabilityArray(root, "Nodes", parsed, defaultType: null);
+        AddCapabilityArray(root, "Endpoints", parsed, defaultType: "Endpoint");
+        return parsed.Values.ToArray();
+    }
+
+    private static void AddCapabilityArray(
+        JsonElement root,
+        string propertyName,
+        Dictionary<string, TswHttpApiNode> parsed,
+        string? defaultType)
+    {
+        if (!TryGetArray(root, propertyName, out var items))
+        {
+            return;
+        }
+
+        foreach (var item in items.EnumerateArray())
+        {
+            var name = TryReadString(item, "Name", "Path", "Node") ?? "";
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var type = TryReadString(item, "Type", "NodeType") ?? defaultType;
+            var writable = TryReadBool(item, "Writable") ?? false;
+            if (parsed.TryGetValue(name, out var existing))
+            {
+                parsed[name] = existing with
+                {
+                    Type = existing.Type ?? type,
+                    Writable = existing.Writable || writable
+                };
+            }
+            else
+            {
+                parsed[name] = new TswHttpApiNode(name, type, writable);
+            }
+        }
+    }
+
+    private static bool TryGetArray(JsonElement root, string propertyName, out JsonElement array)
+    {
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty(propertyName, out array)
+            && array.ValueKind == JsonValueKind.Array)
+        {
+            return true;
+        }
+
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("Values", out var values)
+            && values.ValueKind == JsonValueKind.Object
+            && values.TryGetProperty(propertyName, out array)
+            && array.ValueKind == JsonValueKind.Array)
+        {
+            return true;
+        }
+
+        array = default;
+        return false;
     }
 
     private async Task<JsonDocument> GetJsonAsync(string path, CancellationToken token)
     {
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            throw new InvalidOperationException("TSW API key is not available.");
+        }
+
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(BaseUri, path));
-        request.Headers.Add("DTGCommKey", apiKey);
+        request.Headers.TryAddWithoutValidation("DTGCommKey", apiKey);
         using var response = await http.SendAsync(request, token);
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(token);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: token);
+        if (response.Content.Headers.ContentLength == 0)
+        {
+            throw new JsonException($"TSW API returned an empty response for {path}.");
+        }
+
+        var document = await JsonDocument.ParseAsync(stream, cancellationToken: token);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            document.Dispose();
+            throw new JsonException($"TSW API returned a non-object response for {path}.");
+        }
+
+        return document;
     }
 
     private async Task<string> GetStringValueAsync(string path, string propertyName, CancellationToken token)
     {
         using var data = await GetJsonAsync(path, token);
-        if (data.RootElement.TryGetProperty("Values", out var values)
-            && values.TryGetProperty(propertyName, out var property))
-        {
-            return property.GetString() ?? "";
-        }
-
-        return "";
+        return TryReadString(data.RootElement, propertyName, "") ?? "";
     }
 
     private async Task<string> TryGetActiveCabAsync(CancellationToken token)
@@ -538,21 +995,18 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private async Task<List<TswCabControlSnapshot>> ReadInputControlsAsync(CancellationToken token)
     {
-        using var list = await GetJsonAsync("/list/CurrentDrivableActor", token);
-        if (!list.RootElement.TryGetProperty("Nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+        var actor = await GetStringValueAsync("/get/CurrentDrivableActor.ObjectClass", "ObjectClass", token);
+        var cab = await TryGetActiveCabAsync(token);
+        var capabilities = await GetActorCapabilitiesAsync(actor, cab, token);
+        if (capabilities is null)
         {
             return [];
         }
 
         var controls = new List<TswCabControlSnapshot>();
-        foreach (var node in nodes.EnumerateArray())
+        foreach (var node in capabilities.Nodes)
         {
-            if (!node.TryGetProperty("Name", out var nameProperty))
-            {
-                continue;
-            }
-
-            var name = nameProperty.GetString();
+            var name = node.Name;
             if (string.IsNullOrWhiteSpace(name))
             {
                 continue;
@@ -585,11 +1039,10 @@ internal sealed class TswHttpApiClient : IDisposable
         try
         {
             using var data = await GetJsonAsync(path, token);
-            if (data.RootElement.TryGetProperty("Values", out var values)
-                && values.TryGetProperty(propertyName, out var property)
-                && property.TryGetDouble(out var value))
+            var value = TryReadDouble(data.RootElement, propertyName);
+            if (value is { } number && double.IsFinite(number))
             {
-                return value;
+                return number;
             }
         }
         catch
@@ -645,11 +1098,116 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private static double? TryReadDouble(JsonElement parent, string propertyName)
     {
-        return parent.TryGetProperty(propertyName, out var property)
-            && property.ValueKind == JsonValueKind.Number
-            && property.TryGetDouble(out var value)
-            ? value
+        if (!TryGetValue(parent, propertyName, out var property))
+        {
+            return null;
+        }
+
+        if (property.ValueKind == JsonValueKind.Number && property.TryGetDouble(out var value))
+        {
+            return double.IsFinite(value) && !IsSentinel(value) ? value : null;
+        }
+
+        if (property.ValueKind == JsonValueKind.String
+            && double.TryParse(property.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+        {
+            return double.IsFinite(value) && !IsSentinel(value) ? value : null;
+        }
+
+        return null;
+    }
+
+    private static string? TryReadString(JsonElement parent, params string[] propertyNames)
+    {
+        if (propertyNames.Length == 1 && string.IsNullOrWhiteSpace(propertyNames[0]))
+        {
+            return ReadScalarString(parent);
+        }
+
+        foreach (var propertyName in propertyNames)
+        {
+            if (!TryGetValue(parent, propertyName, out var property))
+            {
+                continue;
+            }
+
+            var value = ReadScalarString(property);
+            if (!string.IsNullOrWhiteSpace(value)
+                && !IsSentinel(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ReadScalarString(JsonElement value)
+    {
+        var result = value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.ToString(),
+            _ => null
+        };
+        return !string.IsNullOrWhiteSpace(result) && !IsSentinel(result)
+            ? result.Trim()
             : null;
+    }
+
+    private static bool? TryReadBool(JsonElement parent, string propertyName)
+    {
+        if (!TryGetValue(parent, propertyName, out var property))
+        {
+            return null;
+        }
+
+        return property.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Number when property.TryGetInt32(out var number) => number != 0,
+            JsonValueKind.String when bool.TryParse(property.GetString(), out var value) => value,
+            _ => null
+        };
+    }
+
+    private static bool TryGetValue(JsonElement parent, string propertyName, out JsonElement value)
+    {
+        if (!string.IsNullOrWhiteSpace(propertyName)
+            && parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        if (parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty("Values", out var values)
+            && values.ValueKind == JsonValueKind.Object
+            && !string.IsNullOrWhiteSpace(propertyName)
+            && values.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static bool IsSentinel(string value)
+    {
+        return value.Equals("none", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("null", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("n/a", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("not available", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("placeholder", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("changeme", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("-9999", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSentinel(double value)
+    {
+        return value == -9999 || value == -999999 || value == -9999999;
     }
 
     private async Task<string> TryGetIdentifierAsync(string control, CancellationToken token)
@@ -662,7 +1220,7 @@ internal sealed class TswHttpApiClient : IDisposable
             if (data.RootElement.TryGetProperty("Values", out var values)
                 && values.TryGetProperty("identifier", out var property))
             {
-                return property.GetString() ?? "";
+                return TryReadString(property, "") ?? "";
             }
         }
         catch
@@ -675,8 +1233,13 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private async Task PatchAsync(string path, CancellationToken token)
     {
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            throw new InvalidOperationException("TSW API key is not available.");
+        }
+
         using var request = new HttpRequestMessage(HttpMethod.Patch, new Uri(BaseUri, path));
-        request.Headers.Add("DTGCommKey", apiKey);
+        request.Headers.TryAddWithoutValidation("DTGCommKey", apiKey);
         using var response = await http.SendAsync(request, token);
         response.EnsureSuccessStatusCode();
     }
@@ -693,40 +1256,138 @@ internal sealed class TswHttpApiClient : IDisposable
         if (changed)
         {
             log(ready ? $"TSW HTTP API ready: {text}" : $"TSW HTTP API unavailable: {text}");
-            StatusChanged?.Invoke(this, new TswHttpApiStatusEventArgs(ready, text));
+            StatusChanged?.Invoke(this, new TswHttpApiStatusEventArgs(ready, text, ApiInfo));
         }
     }
 
     private static string? FindApiKey()
     {
         var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        var primary = Path.Combine(documents, "My Games", "TrainSimWorld6", "Saved", "Config", "CommAPIKey.txt");
-        var candidates = new[]
-        {
-            primary,
-            Path.Combine(documents, "My Games", "TrainSimWorld6", "Saved", "Config", "WindowsNoEditor", "CommAPIKey.txt"),
-            Path.Combine(documents, "My Games", "TrainSimWorld5", "Saved", "Config", "CommAPIKey.txt"),
-            Path.Combine(documents, "My Games", "TrainSimWorld5", "Saved", "Config", "WindowsNoEditor", "CommAPIKey.txt")
-        };
+        var roots = OrderApiKeyRoots(documents, DetectRunningGameMajorVersion());
+        var candidates = roots
+            .SelectMany(root => new[]
+                {
+                    Path.Combine(root, "Saved", "Config", "CommAPIKey.txt"),
+                    Path.Combine(root, "Saved", "Config", "WindowsNoEditor", "CommAPIKey.txt")
+                }
+                .Where(File.Exists)
+                .OrderByDescending(GetLastWriteTimeSafe))
+            .ToArray();
 
         foreach (var path in candidates)
         {
-            if (File.Exists(path))
+            try
             {
-                return File.ReadAllText(path).Trim();
+                var value = File.ReadAllText(path).Trim();
+                if (IsUsableApiKey(value))
+                {
+                    return value;
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
             }
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(primary)!);
+        // Generate only under a game root that already exists. This preserves the
+        // old first-run convenience without creating a TSW6 key on TSW5-only PCs.
+        var configuredRoot = roots
+            .Where(root => Directory.Exists(Path.Combine(root, "Saved")))
+            .OrderByDescending(GetLastWriteTimeSafe)
+            .FirstOrDefault();
+        if (configuredRoot is null)
+        {
+            return null;
+        }
+
+        var configDirectory = Path.Combine(configuredRoot, "Saved", "Config");
+        Directory.CreateDirectory(configDirectory);
         var keyBytes = RandomNumberGenerator.GetBytes(32);
         var key = Convert.ToHexString(keyBytes).ToLowerInvariant();
-        File.WriteAllText(primary, key);
+        File.WriteAllText(Path.Combine(configDirectory, "CommAPIKey.txt"), key);
         return key;
+    }
+
+    internal static IReadOnlyList<string> OrderApiKeyRoots(string documents, int? runningGameMajorVersion)
+    {
+        var roots = new[]
+        {
+            Path.Combine(documents, "My Games", "TrainSimWorld6"),
+            Path.Combine(documents, "My Games", "TrainSimWorld5")
+        };
+        if (runningGameMajorVersion is not (5 or 6))
+        {
+            return roots;
+        }
+
+        var preferredName = $"TrainSimWorld{runningGameMajorVersion.Value}";
+        return roots
+            .OrderByDescending(root => string.Equals(
+                Path.GetFileName(root), preferredName, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+    }
+
+    private static int? DetectRunningGameMajorVersion()
+    {
+        foreach (var process in Process.GetProcessesByName("TrainSimWorld"))
+        {
+            using (process)
+            {
+                try
+                {
+                    var executable = process.MainModule?.FileName ?? "";
+                    var match = Regex.Match(executable, @"Train Sim World (?<version>[56])", RegexOptions.IgnoreCase);
+                    if (match.Success
+                        && int.TryParse(match.Groups["version"].Value, CultureInfo.InvariantCulture, out var version))
+                    {
+                        return version;
+                    }
+                }
+                catch
+                {
+                    // Process inspection can fail during shutdown or under a different user.
+                }
+            }
+        }
+
+        return null;
+    }
+
+    internal static bool IsUsableApiKey(string value)
+    {
+        return !string.IsNullOrWhiteSpace(value)
+            && !IsSentinel(value)
+            && value.Length <= 256
+            && value.All(character => !char.IsWhiteSpace(character));
+    }
+
+    private static DateTime GetLastWriteTimeSafe(string path)
+    {
+        try
+        {
+            return File.Exists(path)
+                ? File.GetLastWriteTimeUtc(path)
+                : Directory.GetLastWriteTimeUtc(path);
+        }
+        catch
+        {
+            return DateTime.MinValue;
+        }
     }
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
         Stop();
+        writeSignal.Dispose();
         http.Dispose();
     }
 }
@@ -747,6 +1408,7 @@ internal sealed class TswHttpApiAxisMapper
     }
 
     public string CurrentProfileName => currentProfile.Name;
+    public string CurrentProfileId => currentProfile.Id;
 
     public void SetContext(string actorClass, string activeCab)
     {
@@ -1129,7 +1791,7 @@ internal sealed class TswHttpApiProfileCatalog
                 || control.Name.Contains("Throttle", StringComparison.OrdinalIgnoreCase));
         if (!profile.Axes.ContainsKey("throttle") && throttle is not null)
         {
-            var combinedThrottleBrake = IsCombinedThrottleBrakeControl(throttle.Name);
+            var combinedThrottleBrake = IsCombinedThrottleBrakeControl(throttle);
             mapped += SetAxis(profile, "throttle", new TswHttpApiAxisBinding
             {
                 ControlName = throttle.Name,
@@ -1277,6 +1939,13 @@ internal sealed class TswHttpApiProfileCatalog
             ?? controls.FirstOrDefault(control => IsWiperCycleControl(control.Name));
     }
 
+    private static bool IsCombinedThrottleBrakeControl(TswCabControlSnapshot control)
+    {
+        return IsCombinedThrottleBrakeControl(control.Name)
+            || (string.Equals(control.Identifier, "Throttle", StringComparison.OrdinalIgnoreCase)
+                && (control.InputValue < -0.05 || control.NormalizedValue is > 0.05 and < 0.45));
+    }
+
     private static bool IsCombinedThrottleBrakeControl(string name)
     {
         return name.Contains("Power", StringComparison.OrdinalIgnoreCase)
@@ -1313,7 +1982,7 @@ internal sealed class TswHttpApiProfileCatalog
     private static string? FindDoorControl(IReadOnlyList<TswCabControlSnapshot> controls, string side, bool release)
     {
         var actionNames = release
-            ? new[] { "DoorRelease", "DoorsRelease", "DoorAllRelease", "DoorsAllRelease", "OpenDoors", "OpenDoor" }
+            ? new[] { "DoorRelease", "DoorsRelease", "DoorAllRelease", "DoorsAllRelease", "OpenDoors", "OpenDoor", "DoorsOpen", "DoorOpen", "DoorsUnlock", "DoorUnlock" }
             : ["DoorClose", "DoorsClose", "DoorCloseInterlock", "DoorsCloseInterlock", "CloseDoors", "CloseDoor"];
 
         foreach (var actionName in actionNames)
@@ -1553,6 +2222,135 @@ internal sealed record TswHttpApiAxisCommand(string SourceControl, IReadOnlyList
 }
 internal sealed record TswHttpApiButtonStepCommand(string ControlName, double Value, double? ReleaseValue, int HoldMs, int DelayBeforeMs, int DelayAfterMs, IReadOnlyList<double> CycleValues);
 internal sealed record TswHttpApiButtonCommand(string SourceCommand, IReadOnlyList<TswHttpApiButtonStepCommand> Steps);
-internal sealed record TswHttpApiStatusEventArgs(bool Ready, string Status);
+internal sealed record TswHttpApiInfo(string GameName, string GameBuildNumber, string ApiVersion, string GameInstanceId)
+{
+    public string APIVersion => ApiVersion;
+    public string GameInstanceID => GameInstanceId;
+}
+internal sealed record TswHttpApiNode(string Name, string? Type, bool Writable);
+internal sealed record TswHttpApiActorCapabilities(
+    string ActorClass,
+    string GameBuildNumber,
+    string GameInstanceId,
+    string Cab,
+    IReadOnlyList<TswHttpApiNode> Nodes);
+internal sealed record TswDeckIdentity(
+    string ActorClass,
+    string Cab,
+    string DeckKey,
+    string ProfileId,
+    string ProfileName)
+{
+    public static TswDeckIdentity? Create(
+        string? actorClass,
+        string? cab,
+        string? profileId,
+        string? profileName)
+    {
+        var exactActor = actorClass?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(exactActor))
+        {
+            return null;
+        }
+
+        var actorHash = SHA256.HashData(Encoding.UTF8.GetBytes(exactActor));
+        return new TswDeckIdentity(
+            exactActor,
+            cab?.Trim() ?? "",
+            $"tsw.actor.{Convert.ToHexString(actorHash).ToLowerInvariant()}",
+            profileId?.Trim() ?? "",
+            profileName?.Trim() ?? "");
+    }
+}
+internal sealed record TswHttpApiStatusEventArgs(bool Ready, string Status, TswHttpApiInfo? Info = null);
 internal sealed record TswCabControlSnapshot(string Name, double InputValue, double? NormalizedValue, string Identifier);
 internal sealed record TswProfileAutoMapResult(bool Changed, int MappedCount, string Message);
+
+internal enum TswQueuedWriteKind
+{
+    Axis,
+    Button
+}
+
+internal sealed class TswQueuedWrite
+{
+    private readonly List<TaskCompletionSource<object?>> completions = [];
+
+    private TswQueuedWrite(TswQueuedWriteKind kind, TaskCompletionSource<object?> completion)
+    {
+        Kind = kind;
+        completions.Add(completion);
+    }
+
+    public TswQueuedWriteKind Kind { get; }
+    public TswHttpApiAxisCommand? Axis { get; private set; }
+    public TswHttpApiButtonCommand? Button { get; private set; }
+
+    public static TswQueuedWrite ForAxis(TswHttpApiAxisCommand command, TaskCompletionSource<object?> completion)
+    {
+        var write = new TswQueuedWrite(TswQueuedWriteKind.Axis, completion)
+        {
+            Axis = command
+        };
+        return write;
+    }
+
+    public static TswQueuedWrite ForButton(TswHttpApiButtonCommand command, TaskCompletionSource<object?> completion)
+    {
+        var write = new TswQueuedWrite(TswQueuedWriteKind.Button, completion)
+        {
+            Button = command
+        };
+        return write;
+    }
+
+    public void MergeAxis(TswHttpApiAxisCommand command, TaskCompletionSource<object?> completion)
+    {
+        if (Kind != TswQueuedWriteKind.Axis || Axis is null)
+        {
+            throw new InvalidOperationException("Only axis writes can be coalesced.");
+        }
+
+        var outputs = Axis.Outputs.ToList();
+        foreach (var output in command.Outputs)
+        {
+            var index = outputs.FindIndex(existing =>
+                string.Equals(existing.ControlName, output.ControlName, StringComparison.OrdinalIgnoreCase));
+            if (index >= 0)
+            {
+                outputs[index] = output;
+            }
+            else
+            {
+                outputs.Add(output);
+            }
+        }
+
+        Axis = new TswHttpApiAxisCommand(command.SourceControl, outputs);
+        completions.Add(completion);
+    }
+
+    public void Complete()
+    {
+        foreach (var completion in completions)
+        {
+            completion.TrySetResult(null);
+        }
+    }
+
+    public void Fail(Exception exception)
+    {
+        foreach (var completion in completions)
+        {
+            completion.TrySetException(exception);
+        }
+    }
+
+    public void Cancel()
+    {
+        foreach (var completion in completions)
+        {
+            completion.TrySetCanceled();
+        }
+    }
+}

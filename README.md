@@ -6,7 +6,8 @@ and driving deck for Train Sim World and other train simulators.
 It has two parts:
 
 - `android/`: native Android tablet app with cab levers, a configurable button deck, throttle readouts, and an emergency-brake gate.
-- `windows/TrainDeck.BridgeApp/`: Windows companion app that receives tablet input over UDP, enables the TSW HTTP API launch option, and sends cab controls to Train Sim World.
+- `windows/TrainDeck.BridgeApp/`: Windows companion app that receives tablet input over UDP and routes cab controls to Train Sim World, Open Rails, or openBVE.
+- `windows/TrainDeck.OpenBvePlugin/`: official openBVE input-device plugin used for direct controls and train identity/telemetry.
 
 TrainDeck is an unofficial community project. It is not affiliated with or endorsed by Dovetail Games.
 
@@ -19,7 +20,7 @@ TrainDeck is an unofficial community project. It is not affiliated with or endor
 
 ## Current Status
 
-TrainDeck is currently tested against Train Sim World 6. It should be adaptable to Train Sim World 5 where the same HTTP API is available.
+TrainDeck supports Train Sim World 6, Open Rails 1.6+, and openBVE 1.14. TSW remains the reference adapter; openBVE 1.14 has also passed local H4/H5 identity-switching acceptance. Open Rails support is new in 0.3.0 and should be treated as simulator/content-specific until it passes acceptance against a local installation.
 
 See `docs/architecture-roadmap.md` for the broader plan to keep TrainDeck usable
 as a portable train-sim control surface with separate game adapters.
@@ -27,7 +28,7 @@ as a portable train-sim control surface with separate game adapters.
 The preferred control path is:
 
 ```text
-Android tablet -> UDP 47331 -> TrainDeck Bridge -> TSW HTTP API -> cab controls
+Android tablet -> UDP 47331 -> TrainDeck Bridge -> active simulator adapter -> cab controls
 ```
 
 Keyboard output remains as a fallback for mapped buttons and for sessions where the TSW API is unavailable.
@@ -35,13 +36,19 @@ Keyboard output remains as a fallback for mapped buttons and for sessions where 
 ## Features
 
 - Android tablet cab deck with six levers and 24 buttons.
-- Direct TSW HTTP API control for throttle, brakes, and reverser.
+- Automatic cab detection and instant switching to that locomotive's saved four-page deck.
+- Independent Driver, Conductor, Engineer, and Easy layouts for every detected train class.
+- Direct TSW HTTP API and Open Rails web API control for supported cab controls.
+- Direct openBVE notch/button control through the packaged official input-device plugin.
+- Foreground-aware simulator selection: a background game cannot steal the active deck.
+- Ordered API writes with axis coalescing, serialized button macros, and per-cab capability discovery.
 - Combined throttle/brake readout: `Emergency`, `Brake %`, `N`, and `Power %`.
 - Hold-to-enter emergency brake gate on the combined throttle.
 - TSW API launch-option helper for Steam installs.
 - Cab snapshot tool for discovering loaded train controls.
 - Run recorder for driving traces that can be analyzed for mapping and assist tuning.
 - Editable button labels and command IDs on the tablet.
+- One-time pairing, authenticated/replay-protected control traffic, and a token-protected live game view.
 - JSON keyboard profile on Windows.
 
 ## Quick Start
@@ -54,12 +61,22 @@ https://github.com/ShaneioCantrai/TrainDeck/releases
 
 1. Download `TrainDeckBridgeSetup-*-win-x64.exe` and `TrainDeck-android-*-debug.apk` from the release assets.
 2. Install and start TrainDeck Bridge on Windows.
-3. Press **Set API Launch Opt** in the bridge.
-4. Restart Train Sim World from Steam.
+3. TrainDeck Bridge ensures Steam's TSW launch options include `-HTTPAPI` while
+   preserving any existing options. The **Enable TSW API** button can retry it.
+4. Restart Train Sim World from Steam if it was already running.
 5. Install and open TrainDeck on the Android tablet.
 6. Tap the bridge address in the tablet header and set it to the Windows bridge address shown in the bridge app.
-7. Load into a drivable cab in TSW.
-8. Confirm the bridge says `TSW API: connected`.
+7. Enter the eight-digit pairing code shown in the Windows bridge, then connect. The tablet and bridge remember their per-device secret.
+8. Load into a drivable cab. The bridge selects a foreground ready simulator and swaps to that train's saved deck.
+9. Confirm the bridge status names the active simulator and vehicle.
+
+### Open Rails
+
+Open Rails 1.6+ exposes its built-in local web API on `127.0.0.1:2150`. Start a driveable activity; TrainDeck discovers the available cab-control schema and publishes a stable Open Rails deck key. Loading/menus do not replace the current tablet layout.
+
+### openBVE
+
+Click **Install openBVE Plugin** in TrainDeck Bridge, approve the Windows elevation prompt, then enable **TrainDeck** once under openBVE's input-device options. The plugin is local-only and releases held input if the bridge disconnects. Load a train to publish its `openbve.train.<sha256>` identity; if exact train identity cannot be read, the bridge deliberately retains the previous deck.
 
 ## Feedback And Tester Reports
 
@@ -126,7 +143,7 @@ TrainDeck release artifacts are built locally into `dist\release\packages`.
 The Windows bridge installer uses Inno Setup 6.
 
 ```powershell
-.\scripts\build-release.ps1 -Version 0.1.0
+.\scripts\build-release.ps1 -Version 0.3.0
 ```
 
 The release package includes:
@@ -136,11 +153,24 @@ The release package includes:
 - `TrainDeck-android-*-debug.apk`: Android tablet app for sideload testing.
 - `SHA256SUMS.txt`: checksums for the release artifacts.
 
+The Windows artifacts also contain `plugins\openbve\TrainDeck.OpenBvePlugin.dll`; they deliberately do not package or replace openBVE's own `OpenBveApi.dll`.
+
 ## TSW HTTP API
 
 TrainDeck Bridge can add `-HTTPAPI` to the Steam launch options for Train Sim World 6. TSW must be restarted after this option is set.
 
-The bridge creates or reads `CommAPIKey.txt` under the user's `Documents\My Games\TrainSimWorld*` config folder and sends the `DTGCommKey` header required by the TSW API.
+For unattended setup or repair, the bridge also exposes the same idempotent
+operation without opening its UI:
+
+```powershell
+& '.\TrainDeck.BridgeApp.exe' --ensure-tsw-api
+```
+
+The bridge prefers an existing usable `CommAPIKey.txt` under the user's `Documents\My Games\TrainSimWorld*` config folders. If none exists, it creates one only below an existing TSW `Saved` folder, then sends the `DTGCommKey` header required by the API.
+
+On connection, TrainDeck reads `/info` to identify the running game, build, API version, and game instance. It discovers writable cab controls from `/list/CurrentDrivableActor`, caches those capabilities for the current actor/cab/build/session, and invalidates the cache when that context changes.
+
+Tablet commands use an authenticated session with monotonic sequence numbers. Sessions expire after inactivity and immediately revoke their game-view capability token; the protocol details and migration notes are in `docs/protocol.md`.
 
 ## Run Recorder
 
@@ -175,7 +205,20 @@ The Windows keyboard fallback profile is stored under the user's roaming app dat
 %APPDATA%\TrainDeck\profiles\default.keyboard.json
 ```
 
-Tablet button labels and command IDs are stored in Android app preferences. Long-press a tablet button to edit it.
+Tablet button labels, command IDs, button order, and active page are stored in
+Android app preferences. Long-press a tablet button to edit it.
+
+When the TSW API detects a drivable actor, the bridge sends the tablet a stable
+identity for that exact train class. The tablet then saves and restores a
+separate four-page deck for that class automatically. The front and rear cab of
+the same train class share a layout; genuinely different train classes do not,
+even when they currently use the same generic Windows control mapping.
+
+On the first run of this version, the existing global tablet deck is preserved
+and becomes the starting template for newly detected cabs. Existing edits are
+not cleared. If cab identity is temporarily unavailable while TSW loads or the
+bridge disconnects, TrainDeck retains the current deck rather than replacing it
+with a blank or generic layout.
 
 ## License
 

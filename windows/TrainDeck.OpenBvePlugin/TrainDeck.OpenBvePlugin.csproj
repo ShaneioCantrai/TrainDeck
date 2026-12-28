@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AssemblyName>TrainDeck.OpenBvePlugin</AssemblyName>
+    <RootNamespace>TrainDeck.OpenBvePlugin</RootNamespace>
+    <AssemblyTitle>TrainDeck openBVE Input</AssemblyTitle>
+    <Description>TrainDeck input-device and telemetry integration for openBVE</Description>
+    <Company>Maple Vibe Inc.</Company>
+    <Product>TrainDeck</Product>
+    <Version>0.3.0</Version>
+    <Copyright>Copyright © Maple Vibe Inc. 2026</Copyright>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OpenBveInstallDir Condition="'$(OpenBveInstallDir)' == ''">C:\Program Files (x86)\openBVE</OpenBveInstallDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="OpenBveApi">
+      <HintPath>$(OpenBveInstallDir)\OpenBveApi.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\TrainDeck.BridgeApp\OpenBveControlMath.cs" Link="Shared\OpenBveControlMath.cs" />
+    <Compile Include="..\TrainDeck.BridgeApp\OpenBveWireProtocol.cs" Link="Shared\OpenBveWireProtocol.cs" />
+  </ItemGroup>
+</Project>

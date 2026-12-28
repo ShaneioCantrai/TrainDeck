@@ -1,5 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace TrainDeck.BridgeApp;
 
@@ -40,6 +43,21 @@ internal sealed class TrainDeckMessage
 
     [JsonPropertyName("dy")]
     public double? DeltaY { get; set; }
+
+    [JsonPropertyName("at")]
+    public long At { get; set; }
+
+    [JsonPropertyName("seq")]
+    public long Sequence { get; set; }
+
+    [JsonPropertyName("session")]
+    public string? Session { get; set; }
+
+    [JsonPropertyName("auth")]
+    public string? Auth { get; set; }
+
+    [JsonPropertyName("pairingCode")]
+    public string? PairingCode { get; set; }
 }
 
 internal sealed class TrainDeckBridgeMessage
@@ -64,6 +82,36 @@ internal sealed class TrainDeckBridgeMessage
 
     [JsonPropertyName("buttons")]
     public List<string> Buttons { get; set; } = [];
+
+    [JsonPropertyName("actorClass")]
+    public string ActorClass { get; set; } = "";
+
+    [JsonPropertyName("simulatorId")]
+    public string SimulatorId { get; set; } = "";
+
+    [JsonPropertyName("simulatorName")]
+    public string SimulatorName { get; set; } = "";
+
+    [JsonPropertyName("vehicleId")]
+    public string VehicleId { get; set; } = "";
+
+    [JsonPropertyName("vehicleName")]
+    public string VehicleName { get; set; } = "";
+
+    [JsonPropertyName("cab")]
+    public string Cab { get; set; } = "";
+
+    [JsonPropertyName("deckKey")]
+    public string DeckKey { get; set; } = "";
+
+    [JsonPropertyName("profileId")]
+    public string ProfileId { get; set; } = "";
+
+    [JsonPropertyName("profileName")]
+    public string ProfileName { get; set; } = "";
+
+    [JsonPropertyName("gameStreamUrl")]
+    public string GameStreamUrl { get; set; } = "";
 
     [JsonPropertyName("speedKmh")]
     public double? SpeedKmh { get; set; }
@@ -106,6 +154,57 @@ internal sealed class TrainDeckBridgeMessage
 
     [JsonPropertyName("at")]
     public long At { get; set; }
+
+    [JsonPropertyName("device")]
+    public string Device { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Sequence { get; set; }
+
+    [JsonPropertyName("session")]
+    public string Session { get; set; } = "";
+
+    [JsonPropertyName("auth")]
+    public string Auth { get; set; } = "";
+
+    [JsonPropertyName("secret")]
+    public string Secret { get; set; } = "";
+
+    [JsonPropertyName("streamToken")]
+    public string StreamToken { get; set; } = "";
+
+    [JsonPropertyName("streamExpiresAt")]
+    public long StreamExpiresAt { get; set; }
+
+    [JsonPropertyName("pairingCode")]
+    public string PairingCode { get; set; } = "";
+}
+
+internal sealed class TrainDeckBridgeEnvelope
+{
+    [JsonPropertyName("app")]
+    public string App { get; set; } = "TrainDeck";
+
+    [JsonPropertyName("version")]
+    public int Version { get; set; } = 1;
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = "";
+
+    [JsonPropertyName("device")]
+    public string Device { get; set; } = "";
+
+    [JsonPropertyName("session")]
+    public string Session { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Sequence { get; set; }
+
+    [JsonPropertyName("payload")]
+    public string Payload { get; set; } = "";
+
+    [JsonPropertyName("auth")]
+    public string Auth { get; set; } = "";
 }
 
 internal sealed record TrainDeckAxisOption(
@@ -126,4 +225,66 @@ internal static class JsonOptions
         PropertyNameCaseInsensitive = true,
         WriteIndented = true
     };
+}
+
+internal static class TrainDeckWireAuth
+{
+    public static string ComputeInbound(TrainDeckMessage message, string secret)
+        => Compute(secret, string.Join("\n", [
+            message.App ?? "",
+            message.Version.ToString(CultureInfo.InvariantCulture),
+            message.Type ?? "",
+            message.Device ?? "",
+            message.Session ?? "",
+            message.Sequence.ToString(CultureInfo.InvariantCulture),
+            message.Command ?? "",
+            message.Label ?? "",
+            message.State ?? "",
+            message.Control ?? "",
+            Number(message.Value),
+            message.Action ?? "",
+            Number(message.DeltaX),
+            Number(message.DeltaY),
+            message.At.ToString(CultureInfo.InvariantCulture)
+        ]));
+
+    public static string ComputeOutbound(TrainDeckBridgeEnvelope message, string secret)
+        => Compute(secret, string.Join("\n", [
+            message.App ?? "",
+            message.Version.ToString(CultureInfo.InvariantCulture),
+            message.Type ?? "",
+            message.Device ?? "",
+            message.Session ?? "",
+            message.Sequence.ToString(CultureInfo.InvariantCulture),
+            message.Payload ?? ""
+        ]));
+
+    private static string Number(double? value)
+        => value is { } number && double.IsFinite(number)
+            ? number.ToString("R", CultureInfo.InvariantCulture)
+            : "";
+
+    private static string Compute(string secret, string canonical)
+    {
+        using var hmac = new HMACSHA256(Convert.FromBase64String(secret));
+        return Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    public static bool FixedTimeEquals(string? expected, string? actual)
+    {
+        if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrWhiteSpace(actual))
+        {
+            return false;
+        }
+
+        try
+        {
+            return CryptographicOperations.FixedTimeEquals(
+                Convert.FromBase64String(expected), Convert.FromBase64String(actual));
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
 }

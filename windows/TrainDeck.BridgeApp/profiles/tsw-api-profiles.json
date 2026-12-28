@@ -940,6 +940,104 @@
       }
     },
     {
+      "id": "class484_island_line",
+      "name": "Class 484 Island Line",
+      "matchActorClasses": [ "RVM_Class484_C" ],
+      "matchActorContains": [ "Class484" ],
+      "axes": {
+        "reverser": [
+          { "controlName": "Reverser (Irregular Lever)", "sourceMin": -1, "sourceMax": 1, "targetMin": 0, "targetMax": 1, "sourceNeutral": 0, "targetNeutral": 0.5 }
+        ],
+        "throttle": [
+          { "controlName": "Throttle (Irregular Lever)", "sourceMin": 0, "sourceMax": 1, "targetMin": -1, "targetMax": 1, "sourceNeutral": 0.5, "targetNeutral": 0 }
+        ]
+      },
+      "buttons": {
+        "horn": {
+          "steps": [
+            { "controlName": "Horn/Whistle (Lever)", "value": 1, "releaseValue": 0, "holdMs": 250, "delayAfterMs": 40 }
+          ]
+        },
+        "master_key_slide": {
+          "steps": [
+            { "controlName": "MasterKey (Toggle Button)", "value": 1, "holdMs": 0, "delayAfterMs": 40 }
+          ]
+        },
+        "aws_reset": {
+          "steps": [
+            { "controlName": "AWS_Reset (Push Button)", "value": 1, "releaseValue": 0, "holdMs": 120, "delayAfterMs": 40 }
+          ]
+        },
+        "alerter": {
+          "steps": [
+            { "controlName": "DSD_Pedal (Push Button)", "value": 1, "releaseValue": 0, "holdMs": 120, "delayAfterMs": 40 }
+          ]
+        },
+        "sander": {
+          "steps": [
+            { "controlName": "Sanding (PushButton)", "value": 1, "releaseValue": 0, "holdMs": 250, "delayAfterMs": 40 }
+          ]
+        },
+        "headlights": {
+          "steps": [
+            { "controlName": "HeadlightSwitch (Irregular Lever)", "holdMs": 0, "delayAfterMs": 40, "cycleValues": [ 0, 0.5, 1 ] }
+          ]
+        },
+        "marker_lights": {
+          "steps": [
+            { "controlName": "HeadlightSwitch (Irregular Lever)", "holdMs": 0, "delayAfterMs": 40, "cycleValues": [ 0, 0.5, 1 ] }
+          ]
+        },
+        "cab_light": {
+          "steps": [
+            { "controlName": "CabLights (Push Button)", "value": 1, "releaseValue": 0, "holdMs": 120, "delayAfterMs": 40 }
+          ]
+        },
+        "gauge_light": {
+          "steps": [
+            { "controlName": "InstrumentDimmerControl(SimpleLever)", "holdMs": 0, "delayAfterMs": 40, "cycleValues": [ 0, 1 ] }
+          ]
+        },
+        "couple": {
+          "steps": [
+            { "controlName": "Couple (PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 }
+          ]
+        },
+        "door_left": {
+          "steps": [
+            { "controlName": "DoorsOpen_L(PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 }
+          ]
+        },
+        "door_right": {
+          "steps": [
+            { "controlName": "DoorsOpen_R(PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 }
+          ]
+        },
+        "door_close_left": {
+          "steps": [
+            { "controlName": "DoorsClose_L(PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 }
+          ]
+        },
+        "door_close_right": {
+          "steps": [
+            { "controlName": "DoorsClose_R(PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 }
+          ]
+        },
+        "door_release": {
+          "steps": [
+            { "controlName": "DoorsOpen_L(PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 },
+            { "controlName": "DoorsOpen_R(PushButton)", "value": 1, "releaseValue": 0, "holdMs": 140, "delayAfterMs": 40 }
+          ]
+        },
+        "emergency_reset": {
+          "steps": [
+            { "controlName": "EmergencyPlunger_Desk (PushButton)", "value": 0, "holdMs": 0, "delayAfterMs": 40 },
+            { "controlName": "SafetySystemEmergency (Toggle)", "value": 0, "holdMs": 0, "delayAfterMs": 40 }
+          ]
+        }
+      }
+    },
+    {
       "id": "class350_1_lnwr",
       "name": "Class 350/1 LNWR",
       "matchActorClasses": [ "RVM_LNWR_Class350-1_DMS1_C" ],

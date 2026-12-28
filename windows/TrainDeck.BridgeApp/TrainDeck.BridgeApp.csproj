@@ -2,13 +2,16 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
+    <Version>0.3.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <Content Include="profiles\tsw-api-profiles.json" CopyToOutputDirectory="PreserveNewest" />
+    <InternalsVisibleTo Include="TrainDeck.Tests" />
   </ItemGroup>
 </Project>

@@ -12,16 +12,19 @@ internal sealed class MainForm : Form
     private readonly Label statusLabel = new();
     private readonly Label addressLabel = new();
     private readonly Label tabletLabel = new();
+    private readonly Label pairingLabel = new();
     private readonly Label apiLabel = new();
     private readonly NumericUpDown portInput = new();
     private readonly Button startStopButton = new();
     private readonly CheckBox keyboardCheck = new();
     private readonly CheckBox autoArmCheck = new();
     private readonly Button launchTabletButton = new();
+    private readonly Button disconnectDeckButton = new();
     private readonly Button launchTswApiButton = new();
     private readonly Button setTswApiOptionButton = new();
     private readonly Button probeApiButton = new();
     private readonly Button snapshotCabButton = new();
+    private readonly Button installOpenBvePluginButton = new();
     private readonly Button runRecorderButton = new();
     private readonly Button openRunsButton = new();
     private readonly Button openProfileButton = new();
@@ -53,6 +56,7 @@ internal sealed class MainForm : Form
         bridge.Log += OnBridgeLog;
         bridge.StatusChanged += OnBridgeStatusChanged;
         bridge.ApiStatusChanged += OnApiStatusChanged;
+        bridge.SimulatorStatusChanged += OnSimulatorStatusChanged;
         bridge.RunRecordingStatusChanged += OnRunRecordingStatusChanged;
 
         BuildUi();
@@ -193,12 +197,18 @@ internal sealed class MainForm : Form
         addressLabel.Margin = new Padding(0, 8, 0, 0);
         statusPanel.Controls.Add(addressLabel);
 
-        tabletLabel.Text = "Tablet: waiting";
+        tabletLabel.Text = "Deck: waiting";
         tabletLabel.AutoSize = true;
         tabletLabel.Margin = new Padding(0, 4, 0, 0);
         statusPanel.Controls.Add(tabletLabel);
 
-        apiLabel.Text = "TSW API: checking";
+        pairingLabel.Text = $"Pairing code: {bridge.PairingCode}";
+        pairingLabel.AutoSize = true;
+        pairingLabel.Margin = new Padding(0, 4, 0, 0);
+        pairingLabel.ForeColor = Color.FromArgb(174, 219, 190);
+        statusPanel.Controls.Add(pairingLabel);
+
+        apiLabel.Text = "Simulators: checking";
         apiLabel.AutoSize = true;
         apiLabel.MaximumSize = new Size(560, 0);
         apiLabel.Margin = new Padding(0, 4, 0, 0);
@@ -259,7 +269,8 @@ internal sealed class MainForm : Form
         });
 
         portInput.Minimum = 1024;
-        portInput.Maximum = 65535;
+        // The game-view listener uses the next TCP port.
+        portInput.Maximum = 65534;
         portInput.Value = 47331;
         portInput.Width = 92;
         row.Controls.Add(portInput);
@@ -293,7 +304,7 @@ internal sealed class MainForm : Form
         };
         row.Controls.Add(keyboardCheck);
 
-        autoArmCheck.Text = "Auto-arm for TSW6";
+        autoArmCheck.Text = "Allow fallback auto-focus";
         autoArmCheck.AutoSize = true;
         autoArmCheck.Checked = true;
         autoArmCheck.Padding = new Padding(8, 7, 0, 0);
@@ -302,8 +313,8 @@ internal sealed class MainForm : Form
         {
             bridge.AutoArmTrainSimWorld = autoArmCheck.Checked;
             AppendLog(autoArmCheck.Checked
-                ? "Auto-arm enabled for TrainSimWorld foreground window."
-                : "Auto-arm disabled.");
+                ? "Fallback keyboard and pointer controls may focus the active simulator."
+                : "Fallback auto-focus disabled; native simulator adapters remain active.");
         };
         row.Controls.Add(autoArmCheck);
 
@@ -334,6 +345,23 @@ internal sealed class MainForm : Form
             }
         };
         buttonRow.Controls.Add(launchTabletButton);
+
+        disconnectDeckButton.Text = "Disconnect Deck";
+        disconnectDeckButton.Width = 150;
+        disconnectDeckButton.Height = 34;
+        disconnectDeckButton.Click += async (_, _) =>
+        {
+            disconnectDeckButton.Enabled = false;
+            try
+            {
+                await bridge.DisconnectDeckAsync("bridge button");
+            }
+            finally
+            {
+                disconnectDeckButton.Enabled = true;
+            }
+        };
+        buttonRow.Controls.Add(disconnectDeckButton);
 
         launchTswApiButton.Text = "Launch TSW";
         launchTswApiButton.Width = 125;
@@ -372,15 +400,15 @@ internal sealed class MainForm : Form
         };
         buttonRow.Controls.Add(setTswApiOptionButton);
 
-        probeApiButton.Text = "Probe TSW API";
-        probeApiButton.Width = 130;
+        probeApiButton.Text = "Probe Simulators";
+        probeApiButton.Width = 145;
         probeApiButton.Height = 34;
         probeApiButton.Click += async (_, _) =>
         {
             probeApiButton.Enabled = false;
             try
             {
-                AppendLog($"TSW API probe: {await bridge.ProbeApiAsync()}");
+                AppendLog(await bridge.ProbeSimulatorsAsync());
             }
             finally
             {
@@ -388,6 +416,27 @@ internal sealed class MainForm : Form
             }
         };
         buttonRow.Controls.Add(probeApiButton);
+
+        installOpenBvePluginButton.Text = "Install openBVE Plugin";
+        installOpenBvePluginButton.Width = 175;
+        installOpenBvePluginButton.Height = 34;
+        installOpenBvePluginButton.Click += async (_, _) =>
+        {
+            installOpenBvePluginButton.Enabled = false;
+            try
+            {
+                AppendLog(await OpenBvePluginInstaller.InstallElevatedAsync());
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Could not install openBVE plugin: {ex.Message}");
+            }
+            finally
+            {
+                installOpenBvePluginButton.Enabled = true;
+            }
+        };
+        buttonRow.Controls.Add(installOpenBvePluginButton);
 
         snapshotCabButton.Text = "Cab Snapshot";
         snapshotCabButton.Width = 120;
@@ -503,7 +552,7 @@ internal sealed class MainForm : Form
         statusLabel.Text = e.Running ? "Listening" : "Stopped";
         statusLabel.ForeColor = e.Running ? Color.FromArgb(73, 160, 120) : Color.FromArgb(206, 84, 65);
         addressLabel.Text = $"PC bridge address: {GetLanAddress()}:{e.Port}";
-        tabletLabel.Text = e.LastRemote is null ? "Tablet: waiting" : $"Tablet: {e.LastRemote.Address}";
+        tabletLabel.Text = e.LastRemote is null ? "Deck: waiting" : $"Deck: {e.LastRemote.Address}";
         startStopButton.Text = e.Running ? "Stop Bridge" : "Start Bridge";
         portInput.Enabled = !e.Running;
     }
@@ -516,11 +565,20 @@ internal sealed class MainForm : Form
             return;
         }
 
-        apiLabel.Text = e.Ready ? $"TSW API: {e.Status}" : $"TSW API: {e.Status}";
+        launchTswApiButton.Text = e.Ready ? "Launch TSW" : "Launch TSW API";
+    }
+
+    private void OnSimulatorStatusChanged(object? sender, SimulatorStatusEventArgs e)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => OnSimulatorStatusChanged(sender, e));
+            return;
+        }
+        apiLabel.Text = e.Status;
         apiLabel.ForeColor = e.Ready
             ? Color.FromArgb(73, 160, 120)
             : Color.FromArgb(218, 198, 103);
-        launchTswApiButton.Text = e.Ready ? "Launch TSW" : "Launch TSW API";
     }
 
     private void OnRunRecordingStatusChanged(object? sender, RunRecordingStatusEventArgs e)
@@ -604,11 +662,11 @@ internal sealed class MainForm : Form
             var status = TswSteamLauncher.GetLaunchOptionStatus();
             AppendLog(status.Enabled
                 ? status.Message
-                : $"{status.Message} Launch TSW passes -HTTPAPI directly for this session.");
+                : TswSteamLauncher.EnsureHttpApiLaunchOption());
         }
         catch (Exception ex)
         {
-            AppendLog($"Could not verify TSW API launch option: {ex.Message}");
+            AppendLog($"Could not enable TSW API launch option: {ex.Message}");
         }
     }
 
