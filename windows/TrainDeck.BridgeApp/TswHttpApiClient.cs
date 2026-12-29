@@ -35,6 +35,7 @@ internal sealed class TswHttpApiClient : IDisposable
     private string? apiKey;
     private string statusText = "not checked";
     private string? capabilityContextKey;
+    private long writeGeneration;
     private string? interactingContextKey;
     private TswHttpApiInfo? apiInfo;
     private TswDeckIdentity? currentDeckIdentity;
@@ -50,6 +51,7 @@ internal sealed class TswHttpApiClient : IDisposable
 
     public bool IsReady { get; private set; }
     public bool HasActiveActor => CurrentDeckIdentity is not null;
+    internal long CabGeneration => Volatile.Read(ref writeGeneration);
     public TswDeckIdentity? CurrentDeckIdentity
     {
         get
@@ -207,25 +209,26 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private Task EnqueueWriteAsync(TswHttpApiAxisCommand command)
     {
-        if (!IsReady || string.IsNullOrWhiteSpace(apiKey))
+        if (!IsReady || !HasActiveActor || string.IsNullOrWhiteSpace(apiKey))
         {
             return Task.CompletedTask;
         }
 
+        var generation = Volatile.Read(ref writeGeneration);
         var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (writeSync)
         {
-            if (writeCts is null || writeCts.IsCancellationRequested)
+            if (writeCts is null || writeCts.IsCancellationRequested || generation != Volatile.Read(ref writeGeneration) || !HasActiveActor || !IsReady)
             {
                 completion.TrySetCanceled();
             }
-            else if (writeQueue.Last?.Value is { Kind: TswQueuedWriteKind.Axis } tail)
+            else if (writeQueue.Last?.Value is { Kind: TswQueuedWriteKind.Axis } tail && tail.Generation == generation)
             {
                 tail.MergeAxis(command, completion);
             }
             else
             {
-                writeQueue.AddLast(TswQueuedWrite.ForAxis(command, completion));
+                writeQueue.AddLast(TswQueuedWrite.ForAxis(command, completion, generation));
                 writeSignal.Release();
             }
         }
@@ -235,21 +238,22 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private Task EnqueueWriteAsync(TswHttpApiButtonCommand command)
     {
-        if (!IsReady || string.IsNullOrWhiteSpace(apiKey))
+        if (!IsReady || !HasActiveActor || string.IsNullOrWhiteSpace(apiKey))
         {
             return Task.CompletedTask;
         }
 
+        var generation = Volatile.Read(ref writeGeneration);
         var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (writeSync)
         {
-            if (writeCts is null || writeCts.IsCancellationRequested)
+            if (writeCts is null || writeCts.IsCancellationRequested || generation != Volatile.Read(ref writeGeneration) || !HasActiveActor || !IsReady)
             {
                 completion.TrySetCanceled();
             }
             else
             {
-                writeQueue.AddLast(TswQueuedWrite.ForButton(command, completion));
+                writeQueue.AddLast(TswQueuedWrite.ForButton(command, completion, generation));
                 writeSignal.Release();
             }
         }
@@ -281,13 +285,14 @@ internal sealed class TswHttpApiClient : IDisposable
 
                 try
                 {
+                    EnsureWriteContext(write.Generation);
                     if (write.Kind == TswQueuedWriteKind.Axis)
                     {
-                        await ExecuteAxisAsync(write.Axis!, token).ConfigureAwait(false);
+                        await ExecuteAxisAsync(write.Axis!, write.Generation, token).ConfigureAwait(false);
                     }
                     else
                     {
-                        await ExecuteButtonAsync(write.Button!, token).ConfigureAwait(false);
+                        await ExecuteButtonAsync(write.Button!, write.Generation, token).ConfigureAwait(false);
                     }
 
                     write.Complete();
@@ -296,6 +301,11 @@ internal sealed class TswHttpApiClient : IDisposable
                 {
                     write.Cancel();
                     throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    // Cab/game identity was invalidated between macro steps.
+                    write.Cancel();
                 }
                 catch (Exception ex)
                 {
@@ -315,18 +325,18 @@ internal sealed class TswHttpApiClient : IDisposable
         }
     }
 
-    private async Task ExecuteAxisAsync(TswHttpApiAxisCommand command, CancellationToken token)
+    private async Task ExecuteAxisAsync(TswHttpApiAxisCommand command, long generation, CancellationToken token)
     {
         foreach (var output in command.Outputs)
         {
-            await EnsureInteractingAsync(output.ControlName, token).ConfigureAwait(false);
+            await EnsureInteractingAsync(output.ControlName, generation, token).ConfigureAwait(false);
             await PatchAsync(
-                $"/set/CurrentDrivableActor/{Uri.EscapeDataString(output.ControlName)}.InputValue?Value={output.Value.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                $"/set/CurrentDrivableActor/{Uri.EscapeDataString(output.ControlName)}.InputValue?Value={output.Value.ToString("0.000000", CultureInfo.InvariantCulture)}", generation,
                 token).ConfigureAwait(false);
         }
     }
 
-    private async Task ExecuteButtonAsync(TswHttpApiButtonCommand command, CancellationToken token)
+    private async Task ExecuteButtonAsync(TswHttpApiButtonCommand command, long generation, CancellationToken token)
     {
         foreach (var step in command.Steps)
         {
@@ -335,7 +345,7 @@ internal sealed class TswHttpApiClient : IDisposable
                 await Task.Delay(step.DelayBeforeMs, token).ConfigureAwait(false);
             }
 
-            await EnsureInteractingAsync(step.ControlName, token).ConfigureAwait(false);
+            await EnsureInteractingAsync(step.ControlName, generation, token).ConfigureAwait(false);
             if (step.CycleValues.Count > 0)
             {
                 var current = await TryGetDoubleValueAsync(
@@ -348,13 +358,13 @@ internal sealed class TswHttpApiClient : IDisposable
                         token).ConfigureAwait(false);
                 var nextValue = NextCycleValue(step.CycleValues, current);
                 await PatchAsync(
-                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={nextValue.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={nextValue.ToString("0.000000", CultureInfo.InvariantCulture)}", generation,
                     token).ConfigureAwait(false);
             }
             else
             {
                 await PatchAsync(
-                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={step.Value.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                    $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={step.Value.ToString("0.000000", CultureInfo.InvariantCulture)}", generation,
                     token).ConfigureAwait(false);
 
                 if (step.HoldMs > 0)
@@ -362,7 +372,7 @@ internal sealed class TswHttpApiClient : IDisposable
                     await Task.Delay(step.HoldMs, token).ConfigureAwait(false);
                     var releaseValue = step.ReleaseValue ?? 0;
                     await PatchAsync(
-                        $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={releaseValue.ToString("0.000000", CultureInfo.InvariantCulture)}",
+                        $"/set/CurrentDrivableActor/{Uri.EscapeDataString(step.ControlName)}.InputValue?Value={releaseValue.ToString("0.000000", CultureInfo.InvariantCulture)}", generation,
                         token).ConfigureAwait(false);
                 }
             }
@@ -397,7 +407,7 @@ internal sealed class TswHttpApiClient : IDisposable
             "/get/CurrentDrivableActor.Function.HUD_GetSpeed",
             "Speed (ms)",
             token);
-        return speedMs is null ? null : Math.Abs(speedMs.Value) * 3.6;
+        return speedMs is null || IsSentinel(speedMs.Value) ? null : Math.Abs(speedMs.Value) * 3.6;
     }
 
     public async Task<TswDriverAidTelemetry?> TryGetDriverAidTelemetryAsync(CancellationToken token)
@@ -656,7 +666,7 @@ internal sealed class TswHttpApiClient : IDisposable
         {
             SetCurrentDeckIdentity(null);
             SetApiInfo(null);
-            UpdateStatus(false, "missing CommAPIKey.txt");
+            UpdateStatus(false, "missing or ambiguous CommAPIKey.txt for the active TSW installation");
             return;
         }
 
@@ -692,7 +702,7 @@ internal sealed class TswHttpApiClient : IDisposable
         {
             SetCurrentDeckIdentity(null);
             SetApiInfo(null);
-            UpdateStatus(false, "bad API key");
+            UpdateStatus(false, "API key rejected; check the active game version/store and restart with -HTTPAPI");
         }
         catch (Exception ex)
         {
@@ -710,8 +720,9 @@ internal sealed class TswHttpApiClient : IDisposable
         }
     }
 
-    private async Task EnsureInteractingAsync(string control, CancellationToken token)
+    private async Task EnsureInteractingAsync(string control, long generation, CancellationToken token)
     {
+        EnsureWriteContext(generation);
         var now = DateTimeOffset.UtcNow;
         lock (interactingSync)
         {
@@ -721,7 +732,7 @@ internal sealed class TswHttpApiClient : IDisposable
             }
         }
 
-        await PatchAsync($"/set/CurrentDrivableActor/{Uri.EscapeDataString(control)}.Interacting?Value=1.000000", token);
+        await PatchAsync($"/set/CurrentDrivableActor/{Uri.EscapeDataString(control)}.Interacting?Value=1.000000", generation, token);
         lock (interactingSync)
         {
             interactingControls[control] = now;
@@ -823,9 +834,16 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private void SetApiInfo(TswHttpApiInfo? info)
     {
+        TswHttpApiInfo? previous;
         lock (statusSync)
         {
+            previous = apiInfo;
             apiInfo = info;
+        }
+        if (!Equals(previous, info))
+        {
+            SetCurrentDeckIdentity(null);
+            InvalidateWriteContext();
         }
     }
 
@@ -843,6 +861,7 @@ internal sealed class TswHttpApiClient : IDisposable
             return;
         }
 
+        InvalidateWriteContext();
         if (identity is null)
         {
             if (previous is not null)
@@ -964,7 +983,29 @@ internal sealed class TswHttpApiClient : IDisposable
             throw new JsonException($"TSW API returned a non-object response for {path}.");
         }
 
+        try
+        {
+            ValidateApiResult(document.RootElement);
+        }
+        catch
+        {
+            document.Dispose();
+            throw;
+        }
         return document;
+    }
+
+    // Older API builds may omit Result. Reject explicit error results even with HTTP 200.
+    internal static void ValidateApiResult(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("Result", out var result))
+            return;
+        if (result.ValueKind == JsonValueKind.False || (result.ValueKind == JsonValueKind.String
+            && result.GetString() is string value
+            && (value.Equals("Error", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("Failed", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("Failure", StringComparison.OrdinalIgnoreCase))))
+            throw new InvalidOperationException("TSW API rejected the operation (Result).");
     }
 
     private async Task<string> GetStringValueAsync(string path, string propertyName, CancellationToken token)
@@ -1207,7 +1248,8 @@ internal sealed class TswHttpApiClient : IDisposable
 
     private static bool IsSentinel(double value)
     {
-        return value == -9999 || value == -999999 || value == -9999999;
+        return !double.IsFinite(value) || Math.Abs(value) >= float.MaxValue / 2d
+            || value == -9999 || value == -999999 || value == -9999999;
     }
 
     private async Task<string> TryGetIdentifierAsync(string control, CancellationToken token)
@@ -1231,8 +1273,9 @@ internal sealed class TswHttpApiClient : IDisposable
         return "";
     }
 
-    private async Task PatchAsync(string path, CancellationToken token)
+    private async Task PatchAsync(string path, long generation, CancellationToken token)
     {
+        EnsureWriteContext(generation);
         if (string.IsNullOrWhiteSpace(apiKey))
         {
             throw new InvalidOperationException("TSW API key is not available.");
@@ -1242,12 +1285,34 @@ internal sealed class TswHttpApiClient : IDisposable
         request.Headers.TryAddWithoutValidation("DTGCommKey", apiKey);
         using var response = await http.SendAsync(request, token);
         response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadAsStringAsync(token);
+        if (body.TrimStart().StartsWith("{", StringComparison.Ordinal))
+        {
+            using var result = JsonDocument.Parse(body);
+            ValidateApiResult(result.RootElement);
+        }
+        EnsureWriteContext(generation);
+    }
+
+    private void EnsureWriteContext(long generation)
+    {
+        if (generation != Volatile.Read(ref writeGeneration) || !IsReady || !HasActiveActor)
+            throw new OperationCanceledException("TSW cab context changed or is unavailable.");
+    }
+
+    private void InvalidateWriteContext()
+    {
+        Interlocked.Increment(ref writeGeneration);
+        CancelQueuedWrites();
+        lock (interactingSync) interactingControls.Clear();
     }
 
     private void UpdateStatus(bool ready, string text)
     {
         var changed = ready != IsReady || !string.Equals(text, StatusText, StringComparison.Ordinal);
+        var wasReady = IsReady;
         IsReady = ready;
+        if (wasReady && !ready) InvalidateWriteContext();
         lock (statusSync)
         {
             statusText = text;
@@ -1263,97 +1328,108 @@ internal sealed class TswHttpApiClient : IDisposable
     private static string? FindApiKey()
     {
         var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        var roots = OrderApiKeyRoots(documents, DetectRunningGameMajorVersion());
-        var candidates = roots
-            .SelectMany(root => new[]
-                {
-                    Path.Combine(root, "Saved", "Config", "CommAPIKey.txt"),
-                    Path.Combine(root, "Saved", "Config", "WindowsNoEditor", "CommAPIKey.txt")
-                }
-                .Where(File.Exists)
-                .OrderByDescending(GetLastWriteTimeSafe))
-            .ToArray();
+        var identity = DetectRunningGameIdentity();
+        var roots = OrderApiKeyRoots(documents, identity.Version, identity.Epic);
+        // A known running version/store must never silently use another game's key.
+        if (identity.Version is int version)
+        {
+            var prefix = $"TrainSimWorld{version}";
+            roots = roots.Where(root => Path.GetFileName(root).StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && (identity.Epic is null || Path.GetFileName(root).EndsWith("EGS", StringComparison.OrdinalIgnoreCase) == identity.Epic))
+                .ToArray();
+        }
+        return ResolveApiKey(roots, allowCreate: identity.Version is not null);
+    }
 
-        foreach (var path in candidates)
+    internal static string? ResolveApiKey(IReadOnlyList<string> roots, bool allowCreate)
+    {
+        var candidates = roots.SelectMany(root => new[]
+        {
+            Path.Combine(root, "Saved", "Config", "CommAPIKey.txt"),
+            Path.Combine(root, "Saved", "Config", "WindowsNoEditor", "CommAPIKey.txt")
+        }).ToArray();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var path in candidates.Where(File.Exists))
         {
             try
             {
                 var value = File.ReadAllText(path).Trim();
-                if (IsUsableApiKey(value))
-                {
-                    return value;
-                }
+                if (IsUsableApiKey(value)) keys.Add(value);
             }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
-        // Generate only under a game root that already exists. This preserves the
-        // old first-run convenience without creating a TSW6 key on TSW5-only PCs.
-        var configuredRoot = roots
-            .Where(root => Directory.Exists(Path.Combine(root, "Saved")))
-            .OrderByDescending(GetLastWriteTimeSafe)
-            .FirstOrDefault();
-        if (configuredRoot is null)
+        // Multiple distinct keys are ambiguous (e.g. Epic and Steam), not a reason to guess.
+        if (keys.Count == 1) return keys.Single();
+        if (keys.Count > 1 || !allowCreate || candidates.Any(File.Exists)) return null;
+
+        // Preserve first-run setup only for a single existing installation. Never replace an
+        // invalid or rejected key, create a foreign game folder, or race another writer.
+        var configured = roots.Where(root => Directory.Exists(Path.Combine(root, "Saved"))).ToArray();
+        if (configured.Length != 1) return null;
+        var directory = Path.Combine(configured[0], "Saved", "Config");
+        try
         {
-            return null;
+            Directory.CreateDirectory(directory);
+            var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            using var stream = new FileStream(Path.Combine(directory, "CommAPIKey.txt"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+            writer.Write(key);
+            return key;
         }
-
-        var configDirectory = Path.Combine(configuredRoot, "Saved", "Config");
-        Directory.CreateDirectory(configDirectory);
-        var keyBytes = RandomNumberGenerator.GetBytes(32);
-        var key = Convert.ToHexString(keyBytes).ToLowerInvariant();
-        File.WriteAllText(Path.Combine(configDirectory, "CommAPIKey.txt"), key);
-        return key;
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
-    internal static IReadOnlyList<string> OrderApiKeyRoots(string documents, int? runningGameMajorVersion)
+    internal static IReadOnlyList<string> OrderApiKeyRoots(string documents, int? runningGameMajorVersion, bool? epic = null)
     {
-        var roots = new[]
-        {
-            Path.Combine(documents, "My Games", "TrainSimWorld6"),
-            Path.Combine(documents, "My Games", "TrainSimWorld5")
-        };
-        if (runningGameMajorVersion is not (5 or 6))
-        {
-            return roots;
-        }
-
-        var preferredName = $"TrainSimWorld{runningGameMajorVersion.Value}";
-        return roots
-            .OrderByDescending(root => string.Equals(
-                Path.GetFileName(root), preferredName, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        var versions = new[] { 7, 6, 5 };
+        var ordered = versions.OrderByDescending(version => version == runningGameMajorVersion);
+        return ordered.SelectMany(version => (epic == true ? new[] { "EGS", "" } : new[] { "", "EGS" })
+            .Select(suffix => Path.Combine(documents, "My Games", $"TrainSimWorld{version}{suffix}"))).ToArray();
     }
 
-    private static int? DetectRunningGameMajorVersion()
+    internal static (int? Version, bool? Epic) DetectRunningGameIdentity()
     {
-        foreach (var process in Process.GetProcessesByName("TrainSimWorld"))
+        var identities = new HashSet<(int? Version, bool? Epic)>();
+        foreach (var name in new[] { "TrainSimWorld", "TrainSimWorld-Win64-Shipping" })
         {
-            using (process)
+            foreach (var process in Process.GetProcessesByName(name))
             {
-                try
+                using (process)
                 {
-                    var executable = process.MainModule?.FileName ?? "";
-                    var match = Regex.Match(executable, @"Train Sim World (?<version>[56])", RegexOptions.IgnoreCase);
-                    if (match.Success
-                        && int.TryParse(match.Groups["version"].Value, CultureInfo.InvariantCulture, out var version))
+                    try
                     {
-                        return version;
+                        var parsed = ParseGameIdentity(process.MainModule?.FileName ?? "");
+                        if (parsed.Version is not null) identities.Add(parsed);
+                    }
+                    catch (Exception)
+                    {
+                        // Process inspection can fail during shutdown or under a different user.
                     }
                 }
-                catch
-                {
-                    // Process inspection can fail during shutdown or under a different user.
-                }
             }
         }
 
-        return null;
+        if (identities.Count == 0 || identities.Select(identity => identity.Version).Distinct().Count() != 1)
+            return (null, null);
+        var version = identities.First().Version;
+        var stores = identities.Where(identity => identity.Epic is not null).Select(identity => identity.Epic).Distinct().ToArray();
+        return (version, stores.Length == 1 ? stores[0] : null);
+    }
+
+    internal static (int? Version, bool? Epic) ParseGameIdentity(string executable)
+    {
+        var match = Regex.Match(executable, @"Train\s*Sim\s*World\s*[®™]?\s*(?<version>[567])(?=[^0-9]|$)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!match.Success || !int.TryParse(match.Groups["version"].Value, out var version))
+            return (null, null);
+        bool? epic = executable.Contains("Epic Games", StringComparison.OrdinalIgnoreCase)
+            || executable.Contains($"TrainSimWorld{version}EGS", StringComparison.OrdinalIgnoreCase)
+            ? true
+            : executable.Contains("steamapps", StringComparison.OrdinalIgnoreCase) ? false : null;
+        return (version, epic);
     }
 
     internal static bool IsUsableApiKey(string value)
@@ -2283,23 +2359,26 @@ internal sealed class TswQueuedWrite
     }
 
     public TswQueuedWriteKind Kind { get; }
+    public long Generation { get; private init; }
     public TswHttpApiAxisCommand? Axis { get; private set; }
     public TswHttpApiButtonCommand? Button { get; private set; }
 
-    public static TswQueuedWrite ForAxis(TswHttpApiAxisCommand command, TaskCompletionSource<object?> completion)
+    public static TswQueuedWrite ForAxis(TswHttpApiAxisCommand command, TaskCompletionSource<object?> completion, long generation = 0)
     {
         var write = new TswQueuedWrite(TswQueuedWriteKind.Axis, completion)
         {
-            Axis = command
+            Axis = command,
+            Generation = generation
         };
         return write;
     }
 
-    public static TswQueuedWrite ForButton(TswHttpApiButtonCommand command, TaskCompletionSource<object?> completion)
+    public static TswQueuedWrite ForButton(TswHttpApiButtonCommand command, TaskCompletionSource<object?> completion, long generation = 0)
     {
         var write = new TswQueuedWrite(TswQueuedWriteKind.Button, completion)
         {
-            Button = command
+            Button = command,
+            Generation = generation
         };
         return write;
     }
