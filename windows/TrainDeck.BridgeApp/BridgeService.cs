@@ -12,6 +12,7 @@ internal sealed class BridgeService : IDisposable
 {
     private static readonly TimeSpan DeckNeutralizeDelay = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan TelemetryInterval = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan MaxAssistTelemetryAge = TimeSpan.FromSeconds(2);
     private const double SpeedHoldNeutral = 0.5;
     private const double SpeedHoldDeadbandKmh = 1.0;
     private const double SpeedHoldMinTargetKmh = 0.0;
@@ -70,6 +71,9 @@ internal sealed class BridgeService : IDisposable
     private string speedHoldMode = "off";
     private string speedHoldLastLog = "";
     private double? lastTelemetrySpeedKmh;
+    private DateTimeOffset? lastTelemetrySpeedAt;
+    private long lastTelemetryGeneration = -1;
+    private long speedHoldGeneration = -1;
     private TswSpeedLimitTelemetry? lastTelemetrySpeedLimit;
     private TswSpeedLimitTelemetry? lastTelemetryNextSpeedLimit;
     private string? lastTelemetrySignalAspect;
@@ -778,9 +782,11 @@ internal sealed class BridgeService : IDisposable
 
     private void ArmSpeedHold(double targetKmh, string reason, bool autoPilot)
     {
-        if (!tswApi.IsReady || !tswApi.IsAxisMapped("throttle"))
+        if (CurrentActiveSimulator() != TrainSimulator.TrainSimWorld || !tswApi.IsReady || !tswApi.HasActiveActor
+            || !tswApi.IsAxisMapped("throttle") || lastTelemetryGeneration != tswApi.CabGeneration
+            || !HasFreshAssistTelemetry(lastTelemetrySpeedAt, DateTimeOffset.UtcNow))
         {
-            LogWarn("TD Speed Hold skipped; throttle API axis is not available for the current cab.");
+            LogWarn("TD Speed Hold skipped; current TSW cab, throttle capability and fresh speed telemetry are required.");
             return;
         }
 
@@ -788,6 +794,7 @@ internal sealed class BridgeService : IDisposable
         speedHoldCruiseTargetKmh = autoPilot ? SpeedHoldMaxTargetKmh : requestedTarget;
         speedHoldTargetKmh = autoPilot ? CalculateAutoPilotTargetKmh(requestedTarget) : speedHoldCruiseTargetKmh;
         speedHoldAutoPilot = autoPilot;
+        speedHoldGeneration = lastTelemetryGeneration;
         speedHoldArmed = true;
         speedHoldMode = autoPilot ? "auto" : "armed";
         speedHoldOutput = SpeedHoldNeutral;
@@ -806,7 +813,8 @@ internal sealed class BridgeService : IDisposable
         speedHoldMode = "off";
         speedHoldOutput = SpeedHoldNeutral;
         LogSpeedHold($"disarmed ({reason})");
-        if (neutralize && tswApi.IsReady && tswApi.IsAxisMapped("throttle"))
+        if (neutralize && speedHoldGeneration == tswApi.CabGeneration
+            && tswApi.IsReady && tswApi.HasActiveActor && tswApi.IsAxisMapped("throttle"))
         {
             _ = SendSpeedHoldAxisAsync(SpeedHoldNeutral);
         }
@@ -850,9 +858,11 @@ internal sealed class BridgeService : IDisposable
             return;
         }
 
-        if (!tswApi.IsReady || !tswApi.IsAxisMapped("throttle"))
+        if (!tswApi.IsReady || !tswApi.HasActiveActor || !tswApi.IsAxisMapped("throttle")
+            || speedHoldGeneration != tswApi.CabGeneration
+            || !HasFreshAssistTelemetry(lastTelemetrySpeedAt, DateTimeOffset.UtcNow))
         {
-            DisarmSpeedHold("API unavailable");
+            DisarmSpeedHold("cab or fresh speed telemetry unavailable; take manual control", neutralize: false);
             return;
         }
 
@@ -876,6 +886,9 @@ internal sealed class BridgeService : IDisposable
             LogInfo($"TD Hold {speedHoldMode,-10} target={speedHoldTargetKmh:0} km/h speed={currentSpeedKmh:0.0} km/h throttle={output:0.000}");
         }
     }
+
+    internal static bool HasFreshAssistTelemetry(DateTimeOffset? sampleAt, DateTimeOffset now)
+        => sampleAt is not null && now >= sampleAt.Value && now - sampleAt.Value <= MaxAssistTelemetryAge;
 
     private double CalculateAutoPilotTargetKmh(double currentSpeedKmh)
     {
@@ -1346,6 +1359,8 @@ internal sealed class BridgeService : IDisposable
 
         if (e.Ready)
         {
+            if (speedHoldArmed && speedHoldGeneration != tswApi.CabGeneration)
+                DisarmSpeedHold("cab or game instance changed; take manual control", neutralize: false);
             autoAxisSuppressedUntilApiReadyLogged = false;
             deckNeutralizedSinceApiLost = false;
             pairedCommandNextAlternate.Clear();
@@ -1441,6 +1456,8 @@ internal sealed class BridgeService : IDisposable
             }
             catch (Exception ex)
             {
+                if (!HasFreshAssistTelemetry(lastTelemetrySpeedAt, DateTimeOffset.UtcNow))
+                    DisarmSpeedHold("telemetry monitor interrupted; take manual control", neutralize: false);
                 LogWarn($"Simulator monitor error: {ex.Message}");
             }
         }
@@ -1470,12 +1487,21 @@ internal sealed class BridgeService : IDisposable
             return;
         }
 
+        var observedGeneration = tswApi.CabGeneration;
         var speedTask = tswApi.TryGetSpeedKmhAsync(token);
         var driverAidTask = tswApi.TryGetDriverAidTelemetryAsync(token);
         await Task.WhenAll(speedTask, driverAidTask);
         var speedKmh = await speedTask;
-        if (speedKmh is null)
+        if (speedKmh is null || !double.IsFinite(speedKmh.Value) || speedKmh.Value < 0
+            || observedGeneration != tswApi.CabGeneration || !tswApi.HasActiveActor)
         {
+            lastTelemetrySpeedAt = null;
+            lastTelemetrySpeedKmh = null;
+            lastTelemetrySpeedLimit = null;
+            lastTelemetryNextSpeedLimit = null;
+            lastTelemetrySignalAspect = null;
+            lastTelemetrySignalDistanceMeters = null;
+            DisarmSpeedHold("speed telemetry unavailable; take manual control", neutralize: false);
             return;
         }
 
@@ -1484,12 +1510,16 @@ internal sealed class BridgeService : IDisposable
         var nextSpeedLimit = driverAid?.Next;
         await DetectScenarioRestartAsync(speedKmh.Value, nextSpeedLimit ?? speedLimit);
         lastTelemetrySpeedKmh = speedKmh.Value;
+        lastTelemetrySpeedAt = DateTimeOffset.UtcNow;
+        lastTelemetryGeneration = observedGeneration;
         lastTelemetrySpeedLimit = speedLimit;
         lastTelemetryNextSpeedLimit = nextSpeedLimit;
         lastTelemetrySignalAspect = driverAid?.SignalAspect;
         lastTelemetrySignalDistanceMeters = driverAid?.SignalDistanceMeters;
         previousTelemetrySpeedKmh = speedKmh.Value;
         previousTelemetrySpeedLimit = nextSpeedLimit ?? speedLimit;
+        if (speedHoldAutoPilot && speedLimit is null)
+            DisarmSpeedHold("current speed limit unavailable; take manual control");
         await UpdateSpeedHoldAsync(speedKmh.Value);
         await WriteRunRecordingSampleAsync(DateTimeOffset.UtcNow, speedKmh.Value, driverAid, token);
         var recordingElapsed = runRecordingStartedAt is { } startedAt
@@ -1852,7 +1882,9 @@ internal sealed class BridgeService : IDisposable
                 pairedCommandNextAlternate.Clear();
                 if (next != TrainSimulator.TrainSimWorld)
                 {
-                    DisarmSpeedHold("active simulator changed");
+                    lastTelemetrySpeedAt = null;
+                    lastTelemetrySpeedKmh = null;
+                    DisarmSpeedHold("active simulator changed", neutralize: false);
                 }
                 CancelDeckNeutralize();
                 LogInfo(next == TrainSimulator.None
