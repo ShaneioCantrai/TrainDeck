@@ -6,126 +6,153 @@ namespace TrainDeck.BridgeApp;
 
 internal static class TswSteamLauncher
 {
-    private const string Tsw6AppId = "3656800";
     private const string HttpApiLaunchOption = "-HTTPAPI";
-    private const string LaunchOptionsPattern = "(?m)^(?<indent>\\s*)\"LaunchOptions\"\\s+\"(?<value>[^\"]*)\"\\s*$";
+    private static readonly (int Version, string AppId)[] SupportedGames =
+        [(7, "4678800"), (6, "3656800"), (5, "2967990")];
+    private const string LaunchOptionsPattern = @"(?m)^(?<indent>[ \t]*)""LaunchOptions""[ \t]+""(?<value>(?:\\.|[^""\\])*)""[ \t]*(?=\r?$)";
 
     public static async Task<string> LaunchWithHttpApiAsync()
     {
-        var optionStatus = GetLaunchOptionStatus();
-        var prefix = optionStatus.Enabled
-            ? "TSW6 Steam launch option already includes -HTTPAPI."
-            : "Passing -HTTPAPI directly for this launch.";
-        var running = IsTrainSimWorldRunning();
-        if (running)
-        {
-            return $"{prefix} TSW is already running, so Steam may not apply API mode to this session. Close TSW fully, then press Launch TSW again.";
-        }
+        if (IsTrainSimWorldRunning())
+            return "TSW is already running. Restart the game with -HTTPAPI if the API is disabled.";
 
-        var steamExe = FindSteamExe();
+        var target = FindTarget();
+        if (target is null)
+            return "No installed TSW 5/6/7 Steam game found. Launch your chosen game with -HTTPAPI manually.";
+
+        var (version, appId, steamExe) = target.Value;
+        var optionStatus = GetLaunchOptionStatus(target.Value);
+        var prefix = $"TSW{version}";
+        // Always pass the flag directly. A steam:// URL cannot carry it reliably.
         if (steamExe is not null)
         {
             Process.Start(new ProcessStartInfo
             {
                 FileName = steamExe,
-                Arguments = $"-applaunch {Tsw6AppId} {HttpApiLaunchOption}",
+                Arguments = $"-applaunch {appId} {HttpApiLaunchOption}",
                 UseShellExecute = false
             });
-
-            if (await WaitForTrainSimWorldAsync(TimeSpan.FromSeconds(12)))
-            {
-                return $"{prefix} Launch requested through steam.exe.";
-            }
+            if (await WaitForTrainSimWorldAsync(TimeSpan.FromSeconds(24)))
+                return $"{prefix} launch requested with -HTTPAPI.";
+            return $"{prefix} launch requested; waiting for the game/API. If needed, start it manually.";
         }
 
+        if (!optionStatus.Enabled)
+            return $"{prefix} launch option is not enabled. Set -HTTPAPI in Steam and launch manually.";
         Process.Start(new ProcessStartInfo
         {
-            FileName = $"steam://rungameid/{Tsw6AppId}",
+            FileName = $"steam://rungameid/{appId}",
             UseShellExecute = true
         });
-
-        if (await WaitForTrainSimWorldAsync(TimeSpan.FromSeconds(12)))
-        {
-            return steamExe is null
-                ? $"{prefix} Launch requested through the Steam URL handler."
-                : $"{prefix} steam.exe did not start TSW, but the Steam URL fallback did.";
-        }
-
-        return $"{prefix} Launch was requested, but no TrainSimWorld process appeared within 24 seconds. Try launching TSW from Steam once; TrainDeck will attach when the API is ready.";
+        return $"{prefix} launch requested through Steam.";
     }
 
     public static string EnsureHttpApiLaunchOption()
     {
-        var localConfig = FindSteamLocalConfig();
+        var target = FindTarget();
+        if (target is null)
+            return "No unambiguous installed Steam TSW target found. Add -HTTPAPI in the chosen game's launcher.";
+        var (version, appId, steamExe) = target.Value;
+        var localConfig = FindSteamLocalConfig(steamExe, appId);
         if (localConfig is null)
-        {
-            return "Could not find Steam localconfig.vdf.";
-        }
+            return $"Could not identify a single Steam user's localconfig.vdf for TSW{version}. Add -HTTPAPI manually.";
 
         var text = File.ReadAllText(localConfig);
-        var appBlock = FindAppBlock(text);
-        if (appBlock is null)
+        var updated = AddHttpApiOption(text, appId);
+        if (updated is null)
+            return $"TSW{version} local launch-options block not found. Add -HTTPAPI in Steam.";
+        if (updated == text)
+            return $"TSW{version} Steam launch option already includes -HTTPAPI.";
+
+        // Preserve the entire existing file and avoid overwriting a concurrent Steam edit.
+        var backup = $"{localConfig}.traindeck-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.bak";
+        var temp = $"{localConfig}.traindeck-{Guid.NewGuid():N}.tmp";
+        try
         {
-            return $"Could not find TSW6 app {Tsw6AppId} in {localConfig}.";
+            File.WriteAllText(temp, updated);
+            if (File.ReadAllText(localConfig) != text)
+                return "Steam configuration changed during setup. Retry after Steam is closed.";
+            File.Replace(temp, localConfig, backup);
         }
-
-        var (start, end) = appBlock.Value;
-        var block = text[start..end];
-        var launchOptionsMatch = Regex.Match(block, LaunchOptionsPattern, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
-        var updatedBlock = launchOptionsMatch.Success
-            ? Regex.Replace(block, LaunchOptionsPattern, match =>
-            {
-                var existing = match.Groups["value"].Value.Trim();
-                var value = ContainsHttpApiOption(existing)
-                    ? existing
-                    : string.IsNullOrWhiteSpace(existing) ? HttpApiLaunchOption : $"{existing} {HttpApiLaunchOption}";
-                return $"{GetPropertyIndent(block)}\"LaunchOptions\"\t\t\"{value}\"";
-            }, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1))
-            : InsertLaunchOption(block);
-        updatedBlock = NormalizeClosingBraceIndent(updatedBlock);
-
-        if (updatedBlock == block)
+        finally
         {
-            return $"TSW6 Steam launch option already includes {HttpApiLaunchOption}.";
+            if (File.Exists(temp)) File.Delete(temp);
         }
-
-        var backup = $"{localConfig}.traindeck-{DateTime.Now:yyyyMMdd-HHmmss}.bak";
-        File.Copy(localConfig, backup, overwrite: false);
-        File.WriteAllText(localConfig, string.Concat(text.AsSpan(0, start), updatedBlock, text.AsSpan(end)));
-
-        var steamRunning = Process.GetProcessesByName("steam").Length > 0;
-        return steamRunning
-            ? $"Wrote {HttpApiLaunchOption} to TSW6 Steam launch options and backed up {Path.GetFileName(backup)}. Steam is running and may overwrite this; fully exit Steam first if the setting does not stick."
-            : $"Wrote {HttpApiLaunchOption} to TSW6 Steam launch options and backed up {Path.GetFileName(backup)}.";
+        return $"Wrote -HTTPAPI to TSW{version} Steam launch options; backed up {Path.GetFileName(backup)}. Steam may overwrite the setting while running.";
     }
 
     public static TswLaunchOptionStatus GetLaunchOptionStatus()
     {
-        var localConfig = FindSteamLocalConfig();
-        if (localConfig is null)
-        {
-            return new TswLaunchOptionStatus(false, false, "Could not find Steam localconfig.vdf.");
-        }
+        var target = FindTarget();
+        return target is null
+            ? new(false, false, "No unambiguous installed Steam TSW target found.")
+            : GetLaunchOptionStatus(target.Value);
+    }
 
-        var text = File.ReadAllText(localConfig);
-        var appBlock = FindAppBlock(text);
-        if (appBlock is null)
-        {
-            return new TswLaunchOptionStatus(true, false, $"Could not find TSW6 app {Tsw6AppId} in Steam local config.");
-        }
+    private static TswLaunchOptionStatus GetLaunchOptionStatus((int Version, string AppId, string? SteamExe) target)
+    {
+        var config = FindSteamLocalConfig(target.SteamExe, target.AppId);
+        if (config is null) return new(false, false, $"No Steam configuration found for TSW{target.Version}.");
+        var text = File.ReadAllText(config);
+        var updated = AddHttpApiOption(text, target.AppId);
+        var enabled = updated is not null && updated == text;
+        return new(true, enabled, $"TSW{target.Version} API launch option is {(enabled ? "enabled" : "not enabled")}.");
+    }
 
-        var (start, end) = appBlock.Value;
-        var block = text[start..end];
-        var enabled = Regex.IsMatch(block, "\"LaunchOptions\"\\s+\"[^\"]*-HTTPAPI[^\"]*\"", RegexOptions.IgnoreCase);
-        return new TswLaunchOptionStatus(true, enabled, enabled
-            ? "TSW API launch option is enabled."
-            : "TSW API launch option is not enabled.");
+    // Select the running Steam version when known; otherwise the newest actually installed game.
+    // An active Epic/unknown game must not cause us to modify another Steam title.
+    private static (int Version, string AppId, string? SteamExe)? FindTarget()
+    {
+        var steamExe = FindSteamExe();
+        var steamRoot = steamExe is null
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam")
+            : Path.GetDirectoryName(steamExe)!;
+        var libraries = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { steamRoot };
+        var libraryFile = Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf");
+        try
+        {
+            if (File.Exists(libraryFile))
+            {
+                foreach (Match match in Regex.Matches(File.ReadAllText(libraryFile), @"""path""[ \t]+""(?<path>(?:\\.|[^""\\])*)""",
+                    RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1)))
+                {
+                    var path = match.Groups["path"].Value.Replace(@"\\", @"\");
+                    if (Path.IsPathFullyQualified(path)) libraries.Add(path);
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (RegexMatchTimeoutException) { }
+
+        var installed = SupportedGames.Where(game => libraries.Any(root =>
+            File.Exists(Path.Combine(root, "steamapps", $"appmanifest_{game.AppId}.acf"))))
+            .Select(game => game.Version).ToArray();
+        var running = TswHttpApiClient.DetectRunningGameIdentity();
+        if (IsTrainSimWorldRunning() && (running.Version is null || running.Epic != false))
+            return null;
+        var selected = SelectInstalledVersion(installed, running.Version);
+        if (selected is null) return null;
+        var app = SupportedGames.Single(game => game.Version == selected);
+        return (app.Version, app.AppId, steamExe);
+    }
+
+    internal static int? SelectInstalledVersion(IEnumerable<int> installed, int? runningVersion)
+    {
+        var known = installed.Where(version => SupportedGames.Any(game => game.Version == version)).Distinct().ToArray();
+        if (runningVersion is not null) return known.Contains(runningVersion.Value) ? runningVersion : null;
+        return known.Length == 0 ? null : known.Max();
     }
 
     public static bool IsTrainSimWorldRunning()
     {
-        return Process.GetProcessesByName("TrainSimWorld").Length > 0
-            || Process.GetProcessesByName("TrainSimWorld-Win64-Shipping").Length > 0;
+        foreach (var name in new[] { "TrainSimWorld", "TrainSimWorld-Win64-Shipping" })
+        {
+            var processes = Process.GetProcessesByName(name);
+            try { if (processes.Length > 0) return true; }
+            finally { foreach (var process in processes) process.Dispose(); }
+        }
+        return false;
     }
 
     private static async Task<bool> WaitForTrainSimWorldAsync(TimeSpan timeout)
@@ -133,44 +160,40 @@ internal static class TswSteamLauncher
         var deadline = DateTimeOffset.UtcNow + timeout;
         while (DateTimeOffset.UtcNow < deadline)
         {
-            if (IsTrainSimWorldRunning())
-            {
-                return true;
-            }
-
+            if (IsTrainSimWorldRunning()) return true;
             await Task.Delay(500);
         }
-
         return false;
     }
 
-    private static string? FindSteamLocalConfig()
+    private static string? FindSteamLocalConfig(string? steamExe, string appId)
     {
-        var steamRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-            "Steam",
-            "userdata");
-        if (!Directory.Exists(steamRoot))
+        var root = Path.Combine(steamExe is null
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam")
+            : Path.GetDirectoryName(steamExe)!, "userdata");
+        if (!Directory.Exists(root)) return null;
+        try
         {
-            return null;
-        }
+            var active = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam\ActiveProcess", "ActiveUser", null);
+            if (active is int activeUser && activeUser != 0)
+            {
+                var config = Path.Combine(root, unchecked((uint)activeUser).ToString(System.Globalization.CultureInfo.InvariantCulture), "config", "localconfig.vdf");
+                return File.Exists(config) ? config : null;
+            }
 
-        return Directory.EnumerateFiles(steamRoot, "localconfig.vdf", SearchOption.AllDirectories)
-            .OrderByDescending(File.GetLastWriteTimeUtc)
-            .FirstOrDefault(path => File.ReadAllText(path).Contains($"\"{Tsw6AppId}\"", StringComparison.Ordinal));
+            var candidates = Directory.EnumerateDirectories(root)
+                .Select(dir => Path.Combine(dir, "config", "localconfig.vdf"))
+                .Where(File.Exists)
+                .Where(path => FindAppBlock(File.ReadAllText(path), appId) is not null)
+                .Take(2).ToArray();
+            return candidates.Length == 1 ? candidates[0] : null;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     private static string? FindSteamExe()
     {
-        var standardPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-            "Steam",
-            "steam.exe");
-        if (File.Exists(standardPath))
-        {
-            return standardPath;
-        }
-
         foreach (var registryPath in new[]
         {
             @"HKEY_CURRENT_USER\Software\Valve\Steam",
@@ -179,146 +202,88 @@ internal static class TswSteamLauncher
         })
         {
             var steamExe = Registry.GetValue(registryPath, "SteamExe", null) as string;
-            if (!string.IsNullOrWhiteSpace(steamExe) && File.Exists(steamExe))
-            {
-                return steamExe;
-            }
-
-            var installPath = Registry.GetValue(registryPath, "InstallPath", null) as string;
+            if (!string.IsNullOrWhiteSpace(steamExe) && File.Exists(steamExe)) return steamExe;
+            var installPath = Registry.GetValue(registryPath, "InstallPath", null) as string
+                ?? Registry.GetValue(registryPath, "SteamPath", null) as string;
             if (!string.IsNullOrWhiteSpace(installPath))
             {
                 var candidate = Path.Combine(installPath, "steam.exe");
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
+                if (File.Exists(candidate)) return candidate;
             }
         }
-
-        return null;
+        var standard = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam", "steam.exe");
+        return File.Exists(standard) ? standard : null;
     }
 
-    private static (int Start, int End)? FindAppBlock(string text)
+    internal static string? AddHttpApiOption(string text, string appId)
     {
-        var appMatch = Regex.Match(text, $"(?m)^\\s+\"{Tsw6AppId}\"\\s*\\r?\\n\\s+\\{{");
+        if (!SupportedGames.Any(game => game.AppId == appId)) return null;
+        var range = FindAppBlock(text, appId);
+        if (range is null) return null;
+        var (start, end) = range.Value;
+        var block = text[start..end];
+        var match = Regex.Match(block, LaunchOptionsPattern, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+        string updated;
+        if (match.Success)
+        {
+            var value = match.Groups["value"];
+            if (ContainsHttpApiOption(value.Value)) return text;
+            var addition = string.IsNullOrWhiteSpace(value.Value) ? HttpApiLaunchOption : $" {HttpApiLaunchOption}";
+            updated = block.Insert(value.Index + value.Length, addition);
+        }
+        else
+        {
+            var closeIndex = block.LastIndexOf('}');
+            var closeLineStart = block.LastIndexOf('\n', closeIndex) + 1;
+            if (closeLineStart <= 0 || !string.IsNullOrWhiteSpace(block[closeLineStart..closeIndex]))
+                return null;
+            var indent = block[closeLineStart..closeIndex] + "\t";
+            var newline = block.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            updated = block.Insert(closeLineStart, $"{indent}\"LaunchOptions\"\t\t\"{HttpApiLaunchOption}\"{newline}");
+        }
+        return text[..start] + updated + text[end..];
+    }
+
+    private static (int Start, int End)? FindAppBlock(string text, string appId)
+    {
+        // IDs are constants from SupportedGames; avoid matching unrelated nested blocks.
+        var appMatch = Regex.Match(text, $@"(?m)^[ \t]+""{Regex.Escape(appId)}""[ \t]*\r?\n[ \t]+\{{",
+            RegexOptions.None, TimeSpan.FromSeconds(1));
         while (appMatch.Success)
         {
-            var openBrace = text.IndexOf('{', appMatch.Index + appMatch.Length - 1);
-            if (openBrace < 0)
-            {
-                return null;
-            }
-
+            var openBrace = appMatch.Index + appMatch.Length - 1;
             var closeBrace = FindMatchingBrace(text, openBrace);
-            if (closeBrace < 0)
-            {
-                return null;
-            }
-
+            if (closeBrace < 0) return null;
             var block = text[appMatch.Index..(closeBrace + 1)];
             if (block.Contains("\"LastPlayed\"", StringComparison.Ordinal)
-                && (block.Contains($"\"{Tsw6AppId}_eula_", StringComparison.Ordinal)
+                && (block.Contains($"\"{appId}_eula_", StringComparison.Ordinal)
                     || block.Contains("\"Playtime\"", StringComparison.Ordinal)
                     || block.Contains("\"BadgeData\"", StringComparison.Ordinal)))
-            {
                 return (appMatch.Index, closeBrace + 1);
-            }
-
             appMatch = appMatch.NextMatch();
         }
-
         return null;
     }
 
     private static int FindMatchingBrace(string text, int openBrace)
     {
         var depth = 0;
+        var quoted = false;
         for (var i = openBrace; i < text.Length; i++)
         {
-            if (text[i] == '{')
-            {
-                depth++;
-            }
-            else if (text[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                {
-                    return i;
-                }
-            }
+            var ch = text[i];
+            if (quoted && ch == '\\') { i++; continue; }
+            if (ch == '"') { quoted = !quoted; continue; }
+            if (quoted) continue;
+            if (ch == '{') depth++;
+            else if (ch == '}' && --depth == 0) return i;
         }
-
         return -1;
     }
 
-    private static string InsertLaunchOption(string block)
-    {
-        var closeIndex = block.LastIndexOf('}');
-        if (closeIndex < 0)
-        {
-            return block;
-        }
-
-        var lineEnding = block.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-        var closeLineStart = block.LastIndexOf('\n', closeIndex);
-        closeLineStart = closeLineStart < 0 ? closeIndex : closeLineStart + 1;
-        if (closeLineStart < closeIndex && block[closeLineStart] == '\r')
-        {
-            closeLineStart++;
-        }
-
-        var inserted = $"{GetPropertyIndent(block)}\"LaunchOptions\"\t\t\"{HttpApiLaunchOption}\"{lineEnding}";
-        return block.Insert(closeLineStart, inserted);
-    }
-
-    private static string GetPropertyIndent(string block)
-    {
-        foreach (var propertyName in new[] { "LastPlayed", "Playtime", "BadgeData" })
-        {
-            var match = Regex.Match(block, $"(?m)^(\\s*)\"{propertyName}\"\\s+\"", RegexOptions.None, TimeSpan.FromSeconds(1));
-            if (match.Success)
-            {
-                return match.Groups[1].Value;
-            }
-        }
-
-        var appKeyIndent = GetAppKeyIndent(block);
-        return $"{appKeyIndent}\t";
-    }
-
-    private static string GetAppKeyIndent(string block)
-    {
-        var match = Regex.Match(block, $"(?m)^(\\s*)\"{Tsw6AppId}\"\\s*$", RegexOptions.None, TimeSpan.FromSeconds(1));
-        return match.Success ? match.Groups[1].Value : "";
-    }
-
-    private static string NormalizeClosingBraceIndent(string block)
-    {
-        var closeIndex = block.LastIndexOf('}');
-        if (closeIndex < 0)
-        {
-            return block;
-        }
-
-        var lineStart = block.LastIndexOf('\n', closeIndex);
-        lineStart = lineStart < 0 ? 0 : lineStart + 1;
-        if (lineStart < closeIndex && block[lineStart] == '\r')
-        {
-            lineStart++;
-        }
-
-        var expected = GetAppKeyIndent(block);
-        var actual = block[lineStart..closeIndex];
-        return actual == expected ? block : string.Concat(block.AsSpan(0, lineStart), expected, block.AsSpan(closeIndex));
-    }
-
-    private static bool ContainsHttpApiOption(string launchOptions)
-    {
-        return launchOptions
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Any(option => string.Equals(option, HttpApiLaunchOption, StringComparison.OrdinalIgnoreCase));
-    }
+    private static bool ContainsHttpApiOption(string launchOptions) =>
+        launchOptions.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(option => string.Equals(option.Trim('"'), HttpApiLaunchOption, StringComparison.OrdinalIgnoreCase));
 }
 
 internal sealed record TswLaunchOptionStatus(bool SteamConfigFound, bool Enabled, string Message);
