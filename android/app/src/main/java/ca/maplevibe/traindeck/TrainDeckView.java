@@ -9,6 +9,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -195,7 +196,10 @@ public final class TrainDeckView extends View {
     private String speedHoldMode = "off";
     private boolean runRecording = false;
     private float runRecordingElapsedSeconds = Float.NaN;
+    private static final long TELEMETRY_TIMEOUT_MS = 2500L;
     private long speedUpdatedAt = 0L;
+    private boolean telemetryStale = false;
+    private final Runnable telemetryExpiry = this::expireTelemetry;
     private boolean gameViewEnabled = false;
     private Bitmap gameFrame;
 
@@ -232,6 +236,7 @@ public final class TrainDeckView extends View {
 
     /** Releases held controls and clears cab-specific transient UI before a profile replacement. */
     public void prepareForDeckSwitch() {
+        markTelemetryUnavailable();
         clearLongPress();
         clearCommandHold();
         clearEmergencyHold();
@@ -298,8 +303,52 @@ public final class TrainDeckView extends View {
         speedHoldMode = holdMode == null || holdMode.trim().isEmpty() ? "off" : holdMode;
         runRecording = recordingRun;
         runRecordingElapsedSeconds = recordingElapsedSeconds;
-        speedUpdatedAt = System.currentTimeMillis();
+        telemetryStale = false;
+        speedUpdatedAt = SystemClock.elapsedRealtime();
+        removeCallbacks(telemetryExpiry);
+        postDelayed(telemetryExpiry, TELEMETRY_TIMEOUT_MS + 1L);
         invalidate();
+    }
+
+    private boolean hasFreshTelemetry() {
+        return Float.isFinite(speedKmh) && speedUpdatedAt > 0L
+                && SystemClock.elapsedRealtime() - speedUpdatedAt <= TELEMETRY_TIMEOUT_MS;
+    }
+
+    private void expireTelemetry() {
+        if (!hasFreshTelemetry() && speedUpdatedAt > 0L) {
+            telemetryStale = true;
+            clearTelemetry();
+        }
+    }
+
+    public void markTelemetryUnavailable() {
+        telemetryStale = speedUpdatedAt > 0L || telemetryStale;
+        clearTelemetry();
+    }
+
+    private void clearTelemetry() {
+        removeCallbacks(telemetryExpiry);
+        speedUpdatedAt = 0L;
+        speedKmh = Float.NaN;
+        speedLimitKmh = Float.NaN;
+        speedLimitDistanceM = Float.NaN;
+        nextSpeedLimitKmh = Float.NaN;
+        nextSpeedLimitDistanceM = Float.NaN;
+        speedHoldArmed = false;
+        speedHoldAutoPilot = false;
+        speedHoldTargetKmh = Float.NaN;
+        speedHoldOutput = Float.NaN;
+        speedHoldMode = "off";
+        runRecording = false;
+        runRecordingElapsedSeconds = Float.NaN;
+        invalidate();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(telemetryExpiry);
+        super.onDetachedFromWindow();
     }
 
     public boolean isRearrangeMode() {
@@ -309,6 +358,7 @@ public final class TrainDeckView extends View {
     public void setTarget(String host, int port) {
         targetHost = host == null ? "" : host;
         targetPort = port;
+        markTelemetryUnavailable();
         capabilitiesKnown = false;
         axisOptions.clear();
         invalidate();
@@ -323,6 +373,7 @@ public final class TrainDeckView extends View {
     }
 
     public void resetAxesFromBridge(String reason) {
+        markTelemetryUnavailable();
         activeAxis = -1;
         activeButton = -1;
         afbEnabled = false;
@@ -688,7 +739,7 @@ public final class TrainDeckView extends View {
             return Color.rgb(206, 84, 65);
         }
 
-        return capabilitiesKnown ? Color.rgb(73, 160, 120) : Color.rgb(217, 154, 49);
+        return capabilitiesKnown && hasFreshTelemetry() ? Color.rgb(73, 160, 120) : Color.rgb(217, 154, 49);
     }
 
     private String shortDeckStatus() {
@@ -875,7 +926,7 @@ public final class TrainDeckView extends View {
     }
 
     private void drawInfoPill(Canvas canvas, RectF pill, boolean speedPill, int index) {
-        boolean fresh = !Float.isNaN(speedKmh) && System.currentTimeMillis() - speedUpdatedAt <= 2500L;
+        boolean fresh = hasFreshTelemetry();
         boolean limitPill = index == 1;
         boolean nextLimitPill = index == 2;
         boolean speedHoldPill = index == 3;
@@ -903,7 +954,7 @@ public final class TrainDeckView extends View {
 
             paint.setColor(fresh ? Color.rgb(174, 219, 190) : Color.rgb(126, 136, 146));
             paint.setTextSize(dp(9));
-            canvas.drawText("KM/H", pill.centerX(), pill.bottom - dp(8), paint);
+            canvas.drawText(telemetryStale && !fresh ? "STALE" : "KM/H", pill.centerX(), pill.bottom - dp(8), paint);
         } else if (limitPill) {
             paint.setColor(limitFresh ? Color.WHITE : Color.rgb(126, 136, 146));
             paint.setTextSize(dp(20));
@@ -1499,7 +1550,7 @@ public final class TrainDeckView extends View {
         speedHoldLimitRect.setEmpty();
         runRecordRect.setEmpty();
 
-        boolean fresh = !Float.isNaN(speedKmh) && System.currentTimeMillis() - speedUpdatedAt <= 2500L;
+        boolean fresh = hasFreshTelemetry();
         float margin = dp(22);
         float gap = dp(14);
         float top = dp(82);
@@ -1509,7 +1560,7 @@ public final class TrainDeckView extends View {
         RectF currentRect = new RectF(margin, top, margin + metricW, top + metricH);
         RectF targetRect = new RectF(currentRect.right + gap, top, currentRect.right + gap + metricW, top + metricH);
         RectF nextRect = new RectF(targetRect.right + gap, top, w - margin, top + metricH);
-        drawAssistMetric(canvas, currentRect, "CURRENT", fresh ? String.format(Locale.US, "%.0f", Math.max(0f, speedKmh)) : "--", "KM/H", fresh);
+        drawAssistMetric(canvas, currentRect, "CURRENT", fresh ? String.format(Locale.US, "%.0f", Math.max(0f, speedKmh)) : "--", telemetryStale && !fresh ? "STALE" : "KM/H", fresh);
         drawAssistMetric(canvas, targetRect, "TARGET", speedHoldArmed && !Float.isNaN(speedHoldTargetKmh)
                 ? String.format(Locale.US, "%.0f", speedHoldTargetKmh) : "--", "KM/H", speedHoldArmed);
         boolean limitFresh = fresh && !Float.isNaN(speedLimitKmh);

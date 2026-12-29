@@ -153,15 +153,138 @@ public sealed class TswInternalsTests
     }
 
     [Theory]
+    [InlineData(7, "TrainSimWorld7")]
     [InlineData(6, "TrainSimWorld6")]
     [InlineData(5, "TrainSimWorld5")]
-    [InlineData(null, "TrainSimWorld6")]
+    [InlineData(null, "TrainSimWorld7")]
     public void OrderApiKeyRoots_PrefersTheRunningGame(int? runningVersion, string expectedFirst)
     {
-        var roots = TswHttpApiClient.OrderApiKeyRoots("C:\\Users\\Tester\\Documents", runningVersion);
-
+        var roots = TswHttpApiClient.OrderApiKeyRoots(@"C:\Users\Tester\Documents", runningVersion);
         Assert.Equal(expectedFirst, Path.GetFileName(roots[0]));
-        Assert.Equal(2, roots.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(6, roots.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Contains(roots, path => Path.GetFileName(path) == "TrainSimWorld7EGS");
+    }
+
+    [Fact]
+    public void OrderApiKeyRoots_PrefersEpicForTheRunningVersion()
+    {
+        var roots = TswHttpApiClient.OrderApiKeyRoots(@"C:\Users\Tester\Documents", 7, true);
+        Assert.Equal("TrainSimWorld7EGS", Path.GetFileName(roots[0]));
+        Assert.Equal("TrainSimWorld7", Path.GetFileName(roots[1]));
+    }
+
+    [Theory]
+    [InlineData(@"D:\SteamLibrary\steamapps\common\Train Sim World 7\WindowsNoEditor\TrainSimWorld.exe", 7, false)]
+    [InlineData(@"C:\Program Files\Epic Games\TrainSimWorld7EGS\TrainSimWorld-Win64-Shipping.exe", 7, true)]
+    [InlineData(@"D:\steamapps\common\Train Sim World® 6\TrainSimWorld.exe", 6, false)]
+    [InlineData(@"D:\Games\Train Sim World 5\TrainSimWorld.exe", 5, null)]
+    [InlineData(@"D:\Games\TrainSimWorld.exe", null, null)]
+    public void ParseGameIdentity_RecognizesGameAndStore(string path, int? version, bool? epic)
+    {
+        Assert.Equal((version, epic), TswHttpApiClient.ParseGameIdentity(path));
+    }
+
+    [Fact]
+    public void ResolveApiKey_RefusesConflictingKeysAndNeverOverwrites()
+    {
+        var parent = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var steam = Path.Combine(parent, "TrainSimWorld7");
+        var epic = Path.Combine(parent, "TrainSimWorld7EGS");
+        try
+        {
+            foreach (var root in new[] { steam, epic })
+                Directory.CreateDirectory(Path.Combine(root, "Saved", "Config"));
+            var first = Path.Combine(steam, "Saved", "Config", "CommAPIKey.txt");
+            var second = Path.Combine(epic, "Saved", "Config", "CommAPIKey.txt");
+            File.WriteAllText(first, "steam-test");
+            File.WriteAllText(second, "epic-test");
+            Assert.Null(TswHttpApiClient.ResolveApiKey([steam, epic], true));
+            Assert.Equal("steam-test", TswHttpApiClient.ResolveApiKey([steam], true));
+            Assert.Equal("epic-test", TswHttpApiClient.ResolveApiKey([epic], true));
+            File.WriteAllText(first, "PLACEHOLDER");
+            Assert.Null(TswHttpApiClient.ResolveApiKey([steam], true));
+            Assert.Equal("PLACEHOLDER", File.ReadAllText(first));
+        }
+        finally { Directory.Delete(parent, true); }
+    }
+
+    [Fact]
+    public void ResolveApiKey_OnlyCreatesForOneExistingAuthorizedRoot()
+    {
+        var parent = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(parent, "TrainSimWorld7");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "Saved"));
+            Assert.Null(TswHttpApiClient.ResolveApiKey([root], false));
+            Assert.False(File.Exists(Path.Combine(root, "Saved", "Config", "CommAPIKey.txt")));
+            var key = TswHttpApiClient.ResolveApiKey([root], true);
+            Assert.NotNull(key);
+            Assert.Equal(key, File.ReadAllText(Path.Combine(root, "Saved", "Config", "CommAPIKey.txt")));
+            Assert.Equal(key, TswHttpApiClient.ResolveApiKey([root], true));
+        }
+        finally { Directory.Delete(parent, true); }
+    }
+
+    [Fact]
+    public void SelectInstalledVersion_UsesRunningVersionOrHighestInstalled()
+    {
+        Assert.Equal(7, TswSteamLauncher.SelectInstalledVersion([5, 6, 7], null));
+        Assert.Equal(6, TswSteamLauncher.SelectInstalledVersion([5, 6, 7], 6));
+        Assert.Null(TswSteamLauncher.SelectInstalledVersion([5, 6], 7));
+        Assert.Null(TswSteamLauncher.SelectInstalledVersion([], null));
+        Assert.Equal(5, TswSteamLauncher.SelectInstalledVersion([5], null));
+    }
+
+    [Fact]
+    public void AddHttpApiOption_ModifiesOnlyChosenGameAndIsIdempotent()
+    {
+        var config = """
+            "apps"
+            {
+                "3656800"
+                {
+                    "LastPlayed" "10"
+                    "Playtime" "20"
+                    "LaunchOptions" "-DX12"
+                }
+                "4678800"
+                {
+                    "LastPlayed" "10"
+                    "Playtime" "20"
+                    "LaunchOptions" "-windowed -foo=\"{test}\""
+                }
+            }
+            """;
+        var changed = TswSteamLauncher.AddHttpApiOption(config, "4678800");
+        Assert.NotNull(changed);
+        Assert.Contains("\"LaunchOptions\" \"-DX12\"", changed);
+        Assert.Contains("-foo=\\\"{test}\\\" -HTTPAPI", changed);
+        Assert.Equal(changed, TswSteamLauncher.AddHttpApiOption(changed, "4678800"));
+        Assert.Null(TswSteamLauncher.AddHttpApiOption(config, "2967990"));
+    }
+
+    [Fact]
+    public void AddHttpApiOption_InsertsMissingFieldWithoutChangingOtherOptions()
+    {
+        var config = "\t\"4678800\"\r\n\t{\r\n\t\t\"LastPlayed\" \"1\"\r\n\t\t\"Playtime\" \"2\"\r\n\t}\r\n";
+        var changed = TswSteamLauncher.AddHttpApiOption(config, "4678800");
+        Assert.NotNull(changed);
+        Assert.Contains("\t\t\"LaunchOptions\"\t\t\"-HTTPAPI\"\r\n", changed);
+        Assert.Equal(changed, TswSteamLauncher.AddHttpApiOption(changed, "4678800"));
+    }
+
+    [Theory]
+    [InlineData("{\"Result\":\"Success\"}", false)]
+    [InlineData("{\"Values\":{}}", false)]
+    [InlineData("{\"Result\":\"Error\"}", true)]
+    [InlineData("{\"Result\":\"FAILED\"}", true)]
+    [InlineData("{\"Result\":false}", true)]
+    public void ValidateApiResult_RejectsExplicitFailureEvenOnHttpSuccess(string json, bool reject)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (reject) Assert.Throws<InvalidOperationException>(() => TswHttpApiClient.ValidateApiResult(doc.RootElement));
+        else TswHttpApiClient.ValidateApiResult(doc.RootElement);
     }
 
     [Fact]
@@ -208,6 +331,25 @@ public sealed class TswInternalsTests
 
         Assert.True(failed.Task.IsFaulted);
         Assert.Same(exception, failed.Task.Exception!.InnerException);
+    }
+
+    [Fact]
+    public void AssistTelemetry_RejectsMissingStaleAndFutureSamples()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.False(BridgeService.HasFreshAssistTelemetry(null, now));
+        Assert.True(BridgeService.HasFreshAssistTelemetry(now.AddSeconds(-1), now));
+        Assert.False(BridgeService.HasFreshAssistTelemetry(now.AddSeconds(-3), now));
+        Assert.False(BridgeService.HasFreshAssistTelemetry(now.AddSeconds(1), now));
+    }
+
+    [Fact]
+    public void QueuedWritesCarryTheirObservedCabGeneration()
+    {
+        var axis = TswQueuedWrite.ForAxis(new TswHttpApiAxisCommand("throttle", []), NewCompletion(), 42);
+        var button = TswQueuedWrite.ForButton(new TswHttpApiButtonCommand("horn", []), NewCompletion(), 43);
+        Assert.Equal(42L, axis.Generation);
+        Assert.Equal(43L, button.Generation);
     }
 
     private static TaskCompletionSource<object?> NewCompletion()

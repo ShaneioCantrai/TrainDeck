@@ -118,6 +118,7 @@ public class MainActivity extends Activity implements TrainDeckView.Callback {
     @Override
     protected void onPause() {
         heartbeatHandler.removeCallbacks(helloHeartbeat);
+        if (deckView != null) deckView.markTelemetryUnavailable();
         stopGameStream();
         super.onPause();
     }

@@ -20,7 +20,7 @@ TrainDeck is an unofficial community project. It is not affiliated with or endor
 
 ## Current Status
 
-TrainDeck supports Train Sim World 6, Open Rails 1.6+, and openBVE 1.14. TSW remains the reference adapter; openBVE 1.14 has also passed local H4/H5 identity-switching acceptance. Open Rails support is new in 0.3.0 and should be treated as simulator/content-specific until it passes acceptance against a local installation.
+TrainDeck supports Train Sim World 6, Open Rails 1.6+, and openBVE 1.14. TSW 5/7 Steam launch and Steam/Epic key discovery are available for testing on the 0.4 foundation branch; live TSW 7 cab-control acceptance remains pending. TSW remains the reference adapter; openBVE 1.14 has also passed local H4/H5 identity-switching acceptance. Open Rails support is new in 0.3.0 and should be treated as simulator/content-specific until it passes acceptance against a local installation.
 
 See `docs/architecture-roadmap.md` for the broader plan to keep TrainDeck usable
 as a portable train-sim control surface with separate game adapters.
@@ -157,7 +157,7 @@ The Windows artifacts also contain `plugins\openbve\TrainDeck.OpenBvePlugin.dll`
 
 ## TSW HTTP API
 
-TrainDeck Bridge can add `-HTTPAPI` to the Steam launch options for Train Sim World 6. TSW must be restarted after this option is set.
+TrainDeck Bridge discovers installed Steam versions 5, 6 and 7 from Steam library manifests. It selects the currently running identified Steam version or the newest installed version when no game is running. It does not modify an ambiguous Steam user configuration or a different version when Epic/unknown TSW is running. Alternatively, add `-HTTPAPI` manually in your chosen game's launcher. TSW must be restarted after this option is set.
 
 For unattended setup or repair, the bridge also exposes the same idempotent
 operation without opening its UI:
@@ -166,11 +166,24 @@ operation without opening its UI:
 & '.\TrainDeck.BridgeApp.exe' --ensure-tsw-api
 ```
 
-The bridge prefers an existing usable `CommAPIKey.txt` under the user's `Documents\My Games\TrainSimWorld*` config folders. If none exists, it creates one only below an existing TSW `Saved` folder, then sends the `DTGCommKey` header required by the API.
+The bridge selects the existing `CommAPIKey.txt` from the running version/store's Documents/My Games configuration (including EGS roots). It rejects conflicting keys instead of guessing, never overwrites an existing key, and creates an initial key only for one unambiguous existing Saved directory of a known running version. It sends the key only to the local game via the `DTGCommKey` header.
 
 On connection, TrainDeck reads `/info` to identify the running game, build, API version, and game instance. It discovers writable cab controls from `/list/CurrentDrivableActor`, caches those capabilities for the current actor/cab/build/session, and invalidates the cache when that context changes.
 
 Tablet commands use an authenticated session with monotonic sequence numbers. Sessions expire after inactivity and immediately revoke their game-view capability token; the protocol details and migration notes are in `docs/protocol.md`.
+
+### Read-only API acceptance catalog
+
+With the selected game running and `-HTTPAPI` enabled, capture a bounded local
+endpoint inventory without issuing any writes:
+
+```powershell
+.\scripts\catalog-tsw-api.ps1 -GameVersion 7 -Store Steam
+```
+
+Use `-Store Epic` for an Epic install. The script does not output the API key or
+raw player/route data. See [0.4 foundation acceptance](docs/0.4-foundation-acceptance.md)
+for the current verification gates.
 
 ## Run Recorder
 
